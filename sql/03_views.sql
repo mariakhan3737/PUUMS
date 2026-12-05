@@ -1,33 +1,72 @@
 -- =====================================================================
--- 03_views.sql  (proposal section 2.9.5)
--- Derived values (bill total, balance, units used) are computed here,
--- not stored, which keeps the base tables in 3NF.
+-- 03_views.sql : derived values computed in views to keep base tables 3NF
 -- =====================================================================
 USE puums;
 
--- Helper: each bill with total, amount paid and remaining balance
+-- Derived full premise address (replaces stored Premise.address)
+CREATE OR REPLACE VIEW vw_PremiseAddress AS
+SELECT  p.premiseId,
+        p.ownerUserId,
+        p.regionId,
+        p.premiseType,
+        p.houseNo,
+        p.street,
+        p.area,
+        r.regionName,
+        c.cityName,
+        c.province,
+        CONCAT('House ', p.houseNo, ', ', p.street, ', ', p.area) AS fullAddress
+FROM Premise p
+JOIN Region r ON r.regionId = p.regionId
+JOIN City   c ON c.cityId   = r.cityId;
+
+-- Derived previousReading & unitsConsumed via window function LAG()
+CREATE OR REPLACE VIEW vw_MeterReadingUsage AS
+SELECT  mr.readingId,
+        mr.connectionId,
+        mr.recordedByUserId,
+        mr.readingMonth,
+        mr.readingDate,
+        COALESCE(
+            LAG(mr.currentReading) OVER (PARTITION BY mr.connectionId ORDER BY mr.readingMonth),
+            0
+        ) AS previousReading,
+        mr.currentReading,
+        mr.currentReading - COALESCE(
+            LAG(mr.currentReading) OVER (PARTITION BY mr.connectionId ORDER BY mr.readingMonth),
+            0
+        ) AS unitsConsumed
+FROM MeterReading mr;
+
+-- Derived bill total, paid amount, remaining balance, and payment status
 CREATE OR REPLACE VIEW vw_BillBalance AS
 SELECT  b.billId,
         b.connectionId,
         b.billingMonth,
+        b.issueDate,
         b.dueDate,
-        b.status,
         b.occVersion,
-        (b.baseAmount + b.fpaAmount + b.gstAmount + b.tankerArrears)          AS totalAmount,
-        COALESCE(pa.paid, 0)                                                   AS paidAmount,
-        (b.baseAmount + b.fpaAmount + b.gstAmount + b.tankerArrears)
-            - COALESCE(pa.paid, 0)                                             AS balanceDue
+        COALESCE(li.totalAmount, 0)                                     AS totalAmount,
+        COALESCE(pa.paidAmount, 0)                                      AS paidAmount,
+        COALESCE(li.totalAmount, 0) - COALESCE(pa.paidAmount, 0)        AS balanceDue,
+        CASE
+            WHEN COALESCE(pa.paidAmount, 0) <= 0 THEN 'Unpaid'
+            WHEN COALESCE(pa.paidAmount, 0) < COALESCE(li.totalAmount, 0) THEN 'Partially Paid'
+            ELSE 'Paid'
+        END                                                             AS status
 FROM Bill b
-LEFT JOIN (SELECT billId, SUM(allocatedAmount) AS paid
-             FROM PaymentAllocation GROUP BY billId) pa
-       ON pa.billId = b.billId;
+LEFT JOIN (SELECT billId, SUM(ROUND(units * unitRate, 2)) AS totalAmount
+             FROM BillLineItem GROUP BY billId) li ON li.billId = b.billId
+LEFT JOIN (SELECT billId, SUM(allocatedAmount) AS paidAmount
+             FROM PaymentAllocation GROUP BY billId) pa ON pa.billId = b.billId;
 
 -- Screen 3 / 4: bill grid limited to the citizen's ACTIVE connections
 CREATE OR REPLACE VIEW vw_CitizenActiveBills AS
-SELECT  p.cnic,
+SELECT  u.userId,
+        u.cnic,
         bb.billId,
-        pr.utilityType                              AS utility,
-        pr.providerName                             AS provider,
+        pr.utilityType  AS utility,
+        pr.providerName AS provider,
         sc.consumerNo,
         bb.billingMonth,
         bb.totalAmount,
@@ -37,11 +76,12 @@ SELECT  p.cnic,
         bb.occVersion
 FROM vw_BillBalance bb
 JOIN ServiceConnection sc ON sc.connectionId = bb.connectionId
-JOIN Premise  p           ON p.premiseId     = sc.premiseId
+JOIN Premise p            ON p.premiseId     = sc.premiseId
+JOIN Users u              ON u.userId        = p.ownerUserId
 JOIN Provider pr          ON pr.providerId   = sc.providerId
 WHERE sc.status = 'Active';
 
--- Screen 14: invoice breakdown (header + line items)
+-- Screen 14: invoice breakdown (header + line items + derived meter usage)
 CREATE OR REPLACE VIEW vw_BillLineItems AS
 SELECT  b.billId,
         pr.providerName,
@@ -50,49 +90,66 @@ SELECT  b.billId,
         sc.meterNo,
         b.billingMonth,
         b.dueDate,
-        b.status,
-        mr.previousReading,
-        mr.currentReading,
-        (mr.currentReading - mr.previousReading)    AS unitsConsumed,
+        bb.status,
+        mru.previousReading,
+        mru.currentReading,
+        mru.unitsConsumed,
         li.itemNo,
+        li.chargeType,
         li.chargeDescription,
         li.units,
         li.unitRate,
-        ROUND(li.units * li.unitRate, 2)            AS lineAmount
+        ROUND(li.units * li.unitRate, 2) AS lineAmount
 FROM Bill b
-JOIN ServiceConnection sc ON sc.connectionId = b.connectionId
-JOIN Provider pr          ON pr.providerId   = sc.providerId
-JOIN BillLineItem li      ON li.billId       = b.billId
-LEFT JOIN MeterReading mr ON mr.connectionId = b.connectionId
-                         AND mr.readingMonth = b.billingMonth;
+JOIN vw_BillBalance bb         ON bb.billId        = b.billId
+JOIN ServiceConnection sc      ON sc.connectionId  = b.connectionId
+JOIN Provider pr               ON pr.providerId    = sc.providerId
+JOIN BillLineItem li           ON li.billId        = b.billId
+LEFT JOIN vw_MeterReadingUsage mru
+                               ON mru.connectionId = b.connectionId
+                              AND mru.readingMonth = b.billingMonth;
 
--- Screen 16: payment ledger with the bills each payment was allocated to
+-- Screen 16: settled payments + rolled-back payment attempts
 CREATE OR REPLACE VIEW vw_PaymentLedger AS
 SELECT  pay.paymentId,
         CONCAT('TXN-', LPAD(pay.paymentId, 5, '0'))  AS transactionRef,
-        pay.cnic,
+        u.userId,
+        u.cnic,
         pay.paymentDate,
-        pay.amountPaid,
+        SUM(pa.allocatedAmount)                      AS amountPaid,
         pay.paymentMethod,
-        pay.transactionStatus,
-        COALESCE(GROUP_CONCAT(CONCAT(pr.utilityType, ' ', DATE_FORMAT(b.billingMonth, '%b %Y'),
-                              ' (Rs. ', pa.allocatedAmount, ')')
-                              ORDER BY b.dueDate SEPARATOR '; '), '-') AS allocatedBills
+        'Successful'                                 AS transactionStatus,
+        GROUP_CONCAT(CONCAT(pr.utilityType, ' ', DATE_FORMAT(b.billingMonth, '%b %Y'),
+                            ' (Rs. ', pa.allocatedAmount, ')')
+                     ORDER BY b.dueDate SEPARATOR '; ') AS allocatedBills
 FROM Payment pay
-LEFT JOIN PaymentAllocation pa ON pa.paymentId    = pay.paymentId
-LEFT JOIN Bill b               ON b.billId        = pa.billId
-LEFT JOIN ServiceConnection sc ON sc.connectionId = b.connectionId
-LEFT JOIN Provider pr          ON pr.providerId   = sc.providerId
-GROUP BY pay.paymentId, pay.cnic, pay.paymentDate, pay.amountPaid,
-         pay.paymentMethod, pay.transactionStatus;
+JOIN PaymentAllocation pa ON pa.paymentId    = pay.paymentId
+JOIN Bill b               ON b.billId        = pa.billId
+JOIN ServiceConnection sc ON sc.connectionId = b.connectionId
+JOIN Premise p            ON p.premiseId     = sc.premiseId
+JOIN Users u              ON u.userId        = p.ownerUserId
+JOIN Provider pr          ON pr.providerId   = sc.providerId
+GROUP BY pay.paymentId, u.userId, u.cnic, pay.paymentDate, pay.paymentMethod
+UNION ALL
+SELECT  NULL                                         AS paymentId,
+        CONCAT('FAIL-', LPAD(pal.attemptId, 5, '0')) AS transactionRef,
+        u.userId,
+        u.cnic,
+        pal.attemptedAt                              AS paymentDate,
+        pal.attemptedAmount                          AS amountPaid,
+        pal.paymentMethod,
+        'Failed'                                     AS transactionStatus,
+        pal.errorReason                              AS allocatedBills
+FROM PaymentAttemptLog pal
+JOIN Users u ON u.userId = pal.userId;
 
 -- Screen 9: unpaid / partially paid bills by provider and region
 CREATE OR REPLACE VIEW vw_OutstandingDebt AS
 SELECT  pr.providerName,
         r.regionName,
-        COUNT(*)                 AS unpaidBills,
-        SUM(bb.balanceDue)       AS amountOutstanding,
-        MIN(bb.dueDate)          AS oldestDueDate
+        COUNT(*)           AS unpaidBills,
+        SUM(bb.balanceDue) AS amountOutstanding,
+        MIN(bb.dueDate)    AS oldestDueDate
 FROM vw_BillBalance bb
 JOIN ServiceConnection sc ON sc.connectionId = bb.connectionId
 JOIN Premise p            ON p.premiseId     = sc.premiseId
@@ -105,8 +162,8 @@ GROUP BY pr.providerName, r.regionName;
 CREATE OR REPLACE VIEW vw_CollectionEfficiency AS
 SELECT  bb.billingMonth,
         pr.providerName,
-        SUM(bb.totalAmount)                                       AS amountBilled,
-        SUM(bb.paidAmount)                                        AS amountCollected,
+        SUM(bb.totalAmount)                                                 AS amountBilled,
+        SUM(bb.paidAmount)                                                  AS amountCollected,
         ROUND(100 * SUM(bb.paidAmount) / NULLIF(SUM(bb.totalAmount), 0), 1) AS efficiencyPct
 FROM vw_BillBalance bb
 JOIN ServiceConnection sc ON sc.connectionId = bb.connectionId
@@ -115,41 +172,44 @@ GROUP BY bb.billingMonth, pr.providerName;
 
 -- Screen 9 heatmap: units consumed per region and utility
 CREATE OR REPLACE VIEW vw_RegionalConsumption AS
-SELECT  mr.readingMonth,
+SELECT  mru.readingMonth,
         r.regionName,
-        SUM(CASE WHEN pr.utilityType = 'Electricity' THEN mr.currentReading - mr.previousReading ELSE 0 END) AS electricityUnits,
-        SUM(CASE WHEN pr.utilityType = 'Gas'         THEN mr.currentReading - mr.previousReading ELSE 0 END) AS gasUnits,
-        SUM(CASE WHEN pr.utilityType = 'Piped Water' THEN mr.currentReading - mr.previousReading ELSE 0 END) AS waterUnits
-FROM MeterReading mr
-JOIN ServiceConnection sc ON sc.connectionId = mr.connectionId
+        SUM(CASE WHEN pr.utilityType = 'Electricity' THEN mru.unitsConsumed ELSE 0 END) AS electricityUnits,
+        SUM(CASE WHEN pr.utilityType = 'Gas'         THEN mru.unitsConsumed ELSE 0 END) AS gasUnits,
+        SUM(CASE WHEN pr.utilityType = 'Piped Water' THEN mru.unitsConsumed ELSE 0 END) AS waterUnits
+FROM vw_MeterReadingUsage mru
+JOIN ServiceConnection sc ON sc.connectionId = mru.connectionId
 JOIN Premise p            ON p.premiseId     = sc.premiseId
 JOIN Region r             ON r.regionId      = p.regionId
 JOIN Provider pr          ON pr.providerId   = sc.providerId
-GROUP BY mr.readingMonth, r.regionName;
+GROUP BY mru.readingMonth, r.regionName;
 
--- Screen 6: open work for an employee's region + provider
+-- Screen 6: open work for an employee's region + provider (no LIMIT 1 / MIN hacks)
 CREATE OR REPLACE VIEW vw_EmployeeTaskQueue AS
-SELECT  CONCAT('CMP-', c.ticketId)              AS taskRef,
-        'Complaint'                              AS taskType,
-        CONCAT(ci.firstName, ' ', ci.lastName)   AS customer,
+SELECT  CONCAT('CMP-', c.ticketId)            AS taskRef,
+        'Complaint'                           AS taskType,
+        CONCAT(u.firstName, ' ', u.lastName)  AS customer,
         p.area,
         c.status,
         p.regionId,
-        c.providerId,
-        c.filingDate                             AS taskDate
+        sc.providerId,
+        c.filingDate                          AS taskDate
 FROM Complaint c
-JOIN Citizen ci ON ci.cnic     = c.cnic
-JOIN Premise p  ON p.premiseId = c.premiseId
+JOIN ServiceConnection sc ON sc.connectionId = c.connectionId
+JOIN Premise p            ON p.premiseId     = sc.premiseId
+JOIN Users u              ON u.userId        = p.ownerUserId
 WHERE c.status <> 'Resolved'
 UNION ALL
-SELECT  CONCAT('T-', tr.requestId),
-        'Water Tanker',
-        CONCAT(ci.firstName, ' ', ci.lastName),
-        tr.deliveryAddress,
+SELECT  CONCAT('T-', tr.requestId)            AS taskRef,
+        'Water Tanker'                        AS taskType,
+        CONCAT(u.firstName, ' ', u.lastName)  AS customer,
+        pa.fullAddress                        AS area,
         tr.status,
-        (SELECT MIN(p2.regionId) FROM Premise p2 WHERE p2.cnic = tr.cnic),
-        (SELECT providerId FROM Provider WHERE utilityType = 'Piped Water' LIMIT 1),
-        tr.deliveryDate
+        pa.regionId,
+        r.providerId,
+        tr.deliveryDate                       AS taskDate
 FROM TankerRequest tr
-JOIN Citizen ci ON ci.cnic = tr.cnic
+JOIN vw_PremiseAddress pa ON pa.premiseId    = tr.premiseId
+JOIN Users u              ON u.userId        = pa.ownerUserId
+JOIN TankerRate r         ON r.tankerRateId  = tr.tankerRateId
 WHERE tr.status IN ('Pending','Dispatched');

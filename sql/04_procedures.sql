@@ -1,5 +1,5 @@
 -- =====================================================================
--- 04_procedures.sql  (proposal section 2.9.4)
+-- 04_procedures.sql : stored procedures (3NF schema + concurrency fixes)
 -- =====================================================================
 USE puums;
 
@@ -13,9 +13,7 @@ DROP PROCEDURE IF EXISTS sp_RegisterCitizen;
 DELIMITER $$
 
 -- ---------------------------------------------------------------------
--- Cascading slab charge for N units, using the tariff version in force
--- on p_asOf for that provider + category.
---   units in slab = LEAST(units, maxUnits) - (minUnits - 1), floored at 0
+-- Cascading slab charge for N units using tariff version in force on p_asOf
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_CalculateCascadingTariff(
     IN  p_providerId INT,
@@ -25,9 +23,6 @@ CREATE PROCEDURE sp_CalculateCascadingTariff(
     OUT p_tariffId   INT,
     OUT p_charge     DECIMAL(12,2))
 BEGIN
-    SET p_tariffId = NULL;
-
-    -- SET (subquery) form: returns NULL instead of raising NOT FOUND
     SET p_tariffId = (SELECT tariffId
                         FROM Tariff
                        WHERE providerId = p_providerId
@@ -50,27 +45,26 @@ END$$
 
 -- ---------------------------------------------------------------------
 -- Billing engine (Screen 18). p_providerId NULL = all providers.
--- Returns a log result set; OUT params carry the counts.
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_GenerateMonthlyBills(
-    IN  p_month      DATE,
-    IN  p_providerId INT,
-    IN  p_runBy      VARCHAR(50),
-    OUT p_generated  INT,
-    OUT p_skipped    INT,
-    OUT p_failed     INT)
+    IN  p_month       DATE,
+    IN  p_providerId  INT,
+    IN  p_runByUserId INT,
+    OUT p_generated   INT,
+    OUT p_skipped     INT,
+    OUT p_failed      INT)
 BEGIN
     DECLARE v_done      INT DEFAULT 0;
     DECLARE v_conn      INT;
+    DECLARE v_premise   INT;
     DECLARE v_consumer  VARCHAR(20);
     DECLARE v_provider  INT;
     DECLARE v_utility   VARCHAR(30);
     DECLARE v_category  VARCHAR(30);
-    DECLARE v_cnic      CHAR(15);
 
     DECLARE cur CURSOR FOR
-        SELECT sc.connectionId, sc.consumerNo, sc.providerId, pr.utilityType,
-               p.premiseType, p.cnic
+        SELECT sc.connectionId, sc.premiseId, sc.consumerNo, sc.providerId,
+               pr.utilityType, p.premiseType
           FROM ServiceConnection sc
           JOIN Premise  p  ON p.premiseId   = sc.premiseId
           JOIN Provider pr ON pr.providerId = sc.providerId
@@ -87,23 +81,23 @@ BEGIN
 
     OPEN cur;
     bill_loop: LOOP
-        FETCH cur INTO v_conn, v_consumer, v_provider, v_utility, v_category, v_cnic;
+        FETCH cur INTO v_conn, v_premise, v_consumer, v_provider, v_utility, v_category;
         IF v_done = 1 THEN LEAVE bill_loop; END IF;
 
-        -- one inner block per connection so a failure only affects that bill
         conn_block: BEGIN
-            DECLARE v_units    DECIMAL(12,2) DEFAULT NULL;
-            DECLARE v_tariff   INT;
-            DECLARE v_energy   DECIMAL(12,2);
-            DECLARE v_fixed    DECIMAL(10,2);
-            DECLARE v_fpaRate  DECIMAL(8,2);
-            DECLARE v_gstPct   DECIMAL(5,2);
-            DECLARE v_fpa      DECIMAL(12,2);
-            DECLARE v_gst      DECIMAL(12,2);
-            DECLARE v_arrears  DECIMAL(12,2) DEFAULT 0;
-            DECLARE v_bill     INT;
-            DECLARE v_item     INT;
-            DECLARE v_err      VARCHAR(255);
+            DECLARE v_units     DECIMAL(12,2) DEFAULT NULL;
+            DECLARE v_tariff    INT;
+            DECLARE v_energy    DECIMAL(12,2);
+            DECLARE v_fixed     DECIMAL(10,2);
+            DECLARE v_fpaRate   DECIMAL(8,2);
+            DECLARE v_gstPct    DECIMAL(5,2);
+            DECLARE v_fpa       DECIMAL(12,2);
+            DECLARE v_gst       DECIMAL(12,2);
+            DECLARE v_arrears   DECIMAL(12,2) DEFAULT 0;
+            DECLARE v_target    INT;
+            DECLARE v_bill      INT;
+            DECLARE v_item      INT;
+            DECLARE v_err       VARCHAR(255);
             DECLARE EXIT HANDLER FOR SQLEXCEPTION
             BEGIN
                 GET DIAGNOSTICS CONDITION 1 v_err = MESSAGE_TEXT;
@@ -118,9 +112,9 @@ BEGIN
                 LEAVE conn_block;
             END IF;
 
-            -- SET (subquery) form so a missing reading does not fire the cursor's NOT FOUND handler
-            SET v_units = (SELECT currentReading - previousReading
-                             FROM MeterReading WHERE connectionId = v_conn AND readingMonth = p_month);
+            SET v_units = (SELECT unitsConsumed
+                             FROM vw_MeterReadingUsage
+                            WHERE connectionId = v_conn AND readingMonth = p_month);
 
             IF v_units IS NULL THEN
                 SET p_skipped = p_skipped + 1;
@@ -138,30 +132,39 @@ BEGIN
             SET v_fpa = ROUND(v_units * v_fpaRate, 2);
             SET v_gst = ROUND((v_energy + v_fixed + v_fpa) * v_gstPct / 100, 2);
 
-            -- water tanker deliveries that month roll into the citizen's first KWSC bill
-            IF v_utility = 'Piped Water' AND v_conn = (
-                   SELECT MIN(sc2.connectionId)
-                     FROM ServiceConnection sc2
-                     JOIN Premise p2 ON p2.premiseId = sc2.premiseId
-                    WHERE p2.cnic = v_cnic AND sc2.providerId = v_provider AND sc2.status = 'Active') THEN
-                SELECT COALESCE(SUM(cost), 0) INTO v_arrears
-                  FROM TankerRequest
-                 WHERE cnic = v_cnic AND status = 'Delivered'
-                   AND DATE_FORMAT(deliveryDate, '%Y-%m-01') = p_month;
+            -- Roll unbilled delivered tankers for THIS premise onto its piped-water connection
+            -- (or first active connection at the premise if it has no piped water).
+            SET v_target = (SELECT sc2.connectionId
+                              FROM ServiceConnection sc2
+                              JOIN Provider pr2 ON pr2.providerId = sc2.providerId
+                             WHERE sc2.premiseId = v_premise AND sc2.status = 'Active'
+                             ORDER BY (pr2.utilityType = 'Piped Water') DESC, sc2.connectionId ASC
+                             LIMIT 1);
+
+            IF v_conn = v_target THEN
+                SELECT COALESCE(SUM(
+                           trate.baseFlatRate + IF(tr.urgency = 'Urgent', trate.urgencySurcharge, 0)
+                       ), 0)
+                  INTO v_arrears
+                  FROM TankerRequest tr
+                  JOIN TankerRate trate ON trate.tankerRateId = tr.tankerRateId
+                 WHERE tr.premiseId = v_premise
+                   AND tr.status = 'Delivered'
+                   AND tr.isBilled = FALSE
+                   AND DATE_FORMAT(tr.deliveryDate, '%Y-%m-01') <= p_month;
             END IF;
 
-            INSERT INTO Bill (billingMonth, issueDate, dueDate, baseAmount, fpaAmount,
-                              gstAmount, tankerArrears, status, connectionId)
+            INSERT INTO Bill (billingMonth, issueDate, dueDate, connectionId)
             VALUES (p_month,
                     LAST_DAY(p_month) + INTERVAL 1 DAY,
                     LAST_DAY(p_month) + INTERVAL 21 DAY,
-                    v_energy + v_fixed, v_fpa, v_gst, v_arrears, 'Unpaid', v_conn);
+                    v_conn);
             SET v_bill = LAST_INSERT_ID();
 
-            -- one line item per slab actually used
-            INSERT INTO BillLineItem (billId, itemNo, chargeDescription, units, unitRate)
+            INSERT INTO BillLineItem (billId, itemNo, chargeType, chargeDescription, units, unitRate)
             SELECT v_bill,
                    ROW_NUMBER() OVER (ORDER BY slabNumber),
+                   'Slab',
                    CONCAT('Slab ', slabNumber, ' (', minUnits, '-', COALESCE(maxUnits, '+'), ')'),
                    GREATEST(0, LEAST(v_units, COALESCE(maxUnits, 999999999)) - GREATEST(minUnits - 1, 0)),
                    ratePerUnit
@@ -173,19 +176,25 @@ BEGIN
 
             IF v_fixed > 0 THEN
                 SET v_item = v_item + 1;
-                INSERT INTO BillLineItem VALUES (v_bill, v_item, 'Fixed charges', 1, v_fixed);
+                INSERT INTO BillLineItem VALUES (v_bill, v_item, 'Fixed', 'Fixed charges', 1, v_fixed);
             END IF;
             IF v_fpa > 0 THEN
                 SET v_item = v_item + 1;
-                INSERT INTO BillLineItem VALUES (v_bill, v_item, 'Fuel price adjustment (FPA)', v_units, v_fpaRate);
+                INSERT INTO BillLineItem VALUES (v_bill, v_item, 'FPA', 'Fuel price adjustment (FPA)', v_units, v_fpaRate);
             END IF;
             IF v_gst > 0 THEN
                 SET v_item = v_item + 1;
-                INSERT INTO BillLineItem VALUES (v_bill, v_item, CONCAT('GST ', v_gstPct, '%'), 1, v_gst);
+                INSERT INTO BillLineItem VALUES (v_bill, v_item, 'GST', CONCAT('GST ', v_gstPct, '%'), 1, v_gst);
             END IF;
             IF v_arrears > 0 THEN
                 SET v_item = v_item + 1;
-                INSERT INTO BillLineItem VALUES (v_bill, v_item, 'Water tanker charges', 1, v_arrears);
+                INSERT INTO BillLineItem VALUES (v_bill, v_item, 'Tanker Arrear', 'Water tanker charges', 1, v_arrears);
+                UPDATE TankerRequest
+                   SET isBilled = TRUE
+                 WHERE premiseId = v_premise
+                   AND status = 'Delivered'
+                   AND isBilled = FALSE
+                   AND DATE_FORMAT(deliveryDate, '%Y-%m-01') <= p_month;
             END IF;
 
             COMMIT;
@@ -196,8 +205,8 @@ BEGIN
     END LOOP;
     CLOSE cur;
 
-    INSERT INTO BillingRun (billingMonth, providerId, billsGenerated, billsSkipped, billsFailed, runBy)
-    VALUES (p_month, p_providerId, p_generated, p_skipped, p_failed, p_runBy);
+    INSERT INTO BillingRun (billingMonth, providerId, billsGenerated, billsSkipped, billsFailed, runByUserId)
+    VALUES (p_month, p_providerId, p_generated, p_skipped, p_failed, p_runByUserId);
 
     INSERT INTO tmp_billing_log (message)
     VALUES (CONCAT('Summary: ', p_generated, ' generated, ', p_skipped, ' skipped, ', p_failed, ' failed'));
@@ -206,12 +215,10 @@ BEGIN
 END$$
 
 -- ---------------------------------------------------------------------
--- TRANSACTION SCREEN (Screen 4): consolidated multi-bill payment
--- p_bills is JSON: [{"billId": 7, "ver": 0}, {"billId": 8, "ver": 1}]
--- "ver" is the occVersion the screen loaded -> optimistic concurrency.
+-- TRANSACTION SCREEN (Screen 4): consolidated multi-bill payment (OCC)
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_ProcessPayment(
-    IN  p_cnic             CHAR(15),
+    IN  p_userId           INT,
     IN  p_bills            JSON,
     IN  p_amount           DECIMAL(12,2),
     IN  p_method           VARCHAR(30),
@@ -230,7 +237,6 @@ BEGIN
     DECLARE v_alloc       DECIMAL(12,2);
     DECLARE v_err         VARCHAR(255);
 
-    -- oldest due date first
     DECLARE cur CURSOR FOR
         SELECT t.billId, t.ver, bb.balanceDue
           FROM tmp_selected_bills t
@@ -241,10 +247,9 @@ BEGIN
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         GET DIAGNOSTICS CONDITION 1 v_err = MESSAGE_TEXT;
-        ROLLBACK;                                          -- undo every step
-        -- record the failed attempt in the ledger (outside the rolled-back txn)
-        INSERT INTO Payment (amountPaid, paymentMethod, transactionStatus, cnic)
-        VALUES (GREATEST(p_amount, 0.01), p_method, 'Failed', p_cnic);
+        ROLLBACK;
+        INSERT INTO PaymentAttemptLog (userId, attemptedAmount, paymentMethod, errorReason)
+        VALUES (p_userId, GREATEST(p_amount, 0.01), p_method, v_err);
         SET p_paymentId = NULL;
         SET p_message   = CONCAT('ROLLBACK: ', v_err);
     END;
@@ -263,13 +268,12 @@ BEGIN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'No bills selected';
     END IF;
 
-    -- every selected bill must belong to this citizen, be unpaid and unchanged
     SELECT COUNT(*) INTO v_valid
       FROM tmp_selected_bills t
-      JOIN Bill b               ON b.billId        = t.billId
-      JOIN ServiceConnection sc ON sc.connectionId = b.connectionId
+      JOIN vw_BillBalance bb    ON bb.billId       = t.billId
+      JOIN ServiceConnection sc ON sc.connectionId = bb.connectionId
       JOIN Premise p            ON p.premiseId     = sc.premiseId
-     WHERE p.cnic = p_cnic AND b.status <> 'Paid' AND b.occVersion = t.ver;
+     WHERE p.ownerUserId = p_userId AND bb.balanceDue > 0 AND bb.occVersion = t.ver;
     IF v_valid <> v_selected THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'OCC check failed: a selected bill changed since it was loaded';
@@ -282,12 +286,9 @@ BEGIN
             SET MESSAGE_TEXT = 'Amount must be > 0 and cannot exceed the selected outstanding balance';
     END IF;
 
-    -- Step 1: payment record
-    INSERT INTO Payment (amountPaid, paymentMethod, transactionStatus, cnic)
-    VALUES (p_amount, p_method, 'Successful', p_cnic);
+    INSERT INTO Payment (paymentMethod) VALUES (p_method);
     SET p_paymentId = LAST_INSERT_ID();
 
-    -- Step 2: allocate across bills, oldest due first
     SET v_remaining = p_amount;
     OPEN cur;
     alloc_loop: LOOP
@@ -296,12 +297,11 @@ BEGIN
 
         SET v_alloc = LEAST(v_remaining, v_due);
         INSERT INTO PaymentAllocation (paymentId, billId, allocatedAmount)
-        VALUES (p_paymentId, v_bill, v_alloc);                 -- trg_prevent_overpayment fires
+        VALUES (p_paymentId, v_bill, v_alloc);
 
         UPDATE Bill
-           SET status     = IF(v_alloc >= v_due, 'Paid', 'Partially Paid'),
-               occVersion = occVersion + 1
-         WHERE billId = v_bill AND occVersion = v_ver;         -- OCC write
+           SET occVersion = occVersion + 1
+         WHERE billId = v_bill AND occVersion = v_ver;
         IF ROW_COUNT() = 0 THEN
             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'OCC conflict while updating bill';
         END IF;
@@ -309,9 +309,6 @@ BEGIN
         SET v_remaining = v_remaining - v_alloc;
     END LOOP;
     CLOSE cur;
-
-    -- Step 3: ledger balance is derived (vw_PaymentLedger / vw_BillBalance),
-    -- so it is up to date as soon as the allocations commit.
 
     IF p_simulateFailure THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Simulated network drop before COMMIT';
@@ -322,14 +319,15 @@ BEGIN
 END$$
 
 -- ---------------------------------------------------------------------
--- Assign an available tanker of the requested capacity (Screen 8)
+-- Assign an available tanker of matching capacity (FOR UPDATE on both)
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_AssignTanker(
     IN  p_requestId INT,
     IN  p_vehicleNo VARCHAR(15),
     OUT p_message   VARCHAR(255))
 BEGIN
-    DECLARE v_err VARCHAR(255);
+    DECLARE v_reqCap INT;
+    DECLARE v_err    VARCHAR(255);
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         GET DIAGNOSTICS CONDITION 1 v_err = MESSAGE_TEXT;
@@ -338,36 +336,44 @@ BEGIN
     END;
 
     START TRANSACTION;
-    IF NOT EXISTS (SELECT 1 FROM TankerRequest WHERE requestId = p_requestId AND status = 'Pending' FOR UPDATE) THEN
+    SELECT r.capacityLiters INTO v_reqCap
+      FROM TankerRequest tr
+      JOIN TankerRate r ON r.tankerRateId = tr.tankerRateId
+     WHERE tr.requestId = p_requestId AND tr.status = 'Pending'
+       FOR UPDATE;
+    IF v_reqCap IS NULL THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Request is not pending';
     END IF;
-    IF NOT EXISTS (SELECT 1
-                     FROM Tanker t JOIN TankerRequest r ON r.requestId = p_requestId
-                    WHERE t.vehicleNo = p_vehicleNo AND t.status = 'Available'
-                      AND t.capacityTier = r.capacityTier AND t.driverId IS NOT NULL) THEN
+
+    IF NOT EXISTS (SELECT 1 FROM Tanker
+                    WHERE vehicleNo = p_vehicleNo
+                      AND status = 'Available'
+                      AND capacityLiters = v_reqCap
+                      AND driverUserId IS NOT NULL
+                      FOR UPDATE) THEN
         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'Tanker not available, has no driver, or wrong capacity';
     END IF;
 
     UPDATE TankerRequest SET vehicleNo = p_vehicleNo, status = 'Dispatched'
-     WHERE requestId = p_requestId;                        -- trg_tanker_status_sync -> Busy
+     WHERE requestId = p_requestId;
     COMMIT;
     SET p_message = 'Dispatched';
 END$$
 
 -- ---------------------------------------------------------------------
--- Admin creates login + employee row atomically (Screen 12)
+-- Admin creates Users + EmployeeProfile atomically (Screen 12)
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_ProvisionEmployee(
-    IN  p_name       VARCHAR(100),
-    IN  p_phone      VARCHAR(15),
-    IN  p_email      VARCHAR(100),
-    IN  p_role       VARCHAR(30),
-    IN  p_department VARCHAR(60),
-    IN  p_providerId INT,
-    IN  p_regionId   INT,
-    IN  p_password   VARCHAR(100),
-    IN  p_accountRole VARCHAR(30),       -- 'Employee' or 'Admin'
-    OUT p_employeeId INT)
+    IN  p_firstName    VARCHAR(50),
+    IN  p_lastName     VARCHAR(50),
+    IN  p_phone        VARCHAR(15),
+    IN  p_email        VARCHAR(100),
+    IN  p_jobTitle     VARCHAR(30),
+    IN  p_providerId   INT,
+    IN  p_regionId     INT,
+    IN  p_passwordHash VARCHAR(255),
+    IN  p_role         VARCHAR(30),       -- 'Employee' or 'Admin'
+    OUT p_userId       INT)
 BEGIN
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
@@ -376,31 +382,32 @@ BEGIN
     END;
 
     START TRANSACTION;
-    INSERT INTO UserAccount (username, passwordHash, role)
-    VALUES (p_email, SHA2(p_password, 256), p_accountRole);
+    INSERT INTO Users (firstName, lastName, phone, email, passwordHash, role)
+    VALUES (p_firstName, p_lastName, p_phone, p_email, p_passwordHash, p_role);
+    SET p_userId = LAST_INSERT_ID();
 
-    INSERT INTO Employee (name, phone, email, role, department, accountId, providerId, regionId)
-    VALUES (p_name, p_phone, p_email, p_role, p_department, LAST_INSERT_ID(), p_providerId, p_regionId);
-    SET p_employeeId = LAST_INSERT_ID();
+    INSERT INTO EmployeeProfile (userId, jobTitle, providerId, regionId)
+    VALUES (p_userId, p_jobTitle, p_providerId, p_regionId);
     COMMIT;
 END$$
 
 -- ---------------------------------------------------------------------
--- Citizen self-registration: account + citizen + primary premise (Screen 2)
+-- Citizen self-registration: Users + primary Premise (Screen 2)
 -- ---------------------------------------------------------------------
 CREATE PROCEDURE sp_RegisterCitizen(
-    IN p_cnic        CHAR(15),
-    IN p_firstName   VARCHAR(50),
-    IN p_lastName    VARCHAR(50),
-    IN p_phone       VARCHAR(15),
-    IN p_email       VARCHAR(100),
-    IN p_password    VARCHAR(100),
-    IN p_houseNo     VARCHAR(20),
-    IN p_street      VARCHAR(60),
-    IN p_area        VARCHAR(60),
-    IN p_regionId    INT,
-    IN p_premiseType VARCHAR(30))
+    IN p_cnic         CHAR(15),
+    IN p_firstName    VARCHAR(50),
+    IN p_lastName     VARCHAR(50),
+    IN p_phone        VARCHAR(15),
+    IN p_email        VARCHAR(100),
+    IN p_passwordHash VARCHAR(255),
+    IN p_houseNo      VARCHAR(20),
+    IN p_street       VARCHAR(60),
+    IN p_area         VARCHAR(60),
+    IN p_regionId     INT,
+    IN p_premiseType  VARCHAR(30))
 BEGIN
+    DECLARE v_uid INT;
     DECLARE EXIT HANDLER FOR SQLEXCEPTION
     BEGIN
         ROLLBACK;
@@ -408,15 +415,12 @@ BEGIN
     END;
 
     START TRANSACTION;
-    INSERT INTO UserAccount (username, passwordHash, role)
-    VALUES (p_cnic, SHA2(p_password, 256), 'Citizen');          -- role is fixed: no dropdown
+    INSERT INTO Users (cnic, firstName, lastName, phone, email, passwordHash, role)
+    VALUES (p_cnic, p_firstName, p_lastName, p_phone, p_email, p_passwordHash, 'Citizen');
+    SET v_uid = LAST_INSERT_ID();
 
-    INSERT INTO Citizen (cnic, firstName, lastName, phone, email, accountId)
-    VALUES (p_cnic, p_firstName, p_lastName, p_phone, p_email, LAST_INSERT_ID());
-
-    INSERT INTO Premise (address, houseNo, street, area, premiseType, cnic, regionId)
-    VALUES (CONCAT('House ', p_houseNo, ', ', p_street, ', ', p_area),
-            p_houseNo, p_street, p_area, p_premiseType, p_cnic, p_regionId);
+    INSERT INTO Premise (houseNo, street, area, premiseType, ownerUserId, regionId)
+    VALUES (p_houseNo, p_street, p_area, p_premiseType, v_uid, p_regionId);
     COMMIT;
 END$$
 

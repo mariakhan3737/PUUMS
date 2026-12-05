@@ -1,13 +1,13 @@
 -- =====================================================================
--- 02_triggers.sql  (proposal section 2.9.3)
+-- 02_triggers.sql : integrity & audit triggers (3NF schema)
 -- =====================================================================
 USE puums;
 
 DROP TRIGGER IF EXISTS trg_prevent_overpayment;
 DROP TRIGGER IF EXISTS trg_validate_meter_reading;
 DROP TRIGGER IF EXISTS trg_validate_meter_reading_upd;
-DROP TRIGGER IF EXISTS trg_prevent_overlapping_tariff;
-DROP TRIGGER IF EXISTS trg_prevent_overlapping_tariff_upd;
+DROP TRIGGER IF EXISTS trg_validate_tariff_slab_overlap;
+DROP TRIGGER IF EXISTS trg_validate_tariff_slab_overlap_upd;
 DROP TRIGGER IF EXISTS trg_tanker_status_sync;
 DROP TRIGGER IF EXISTS trg_complaint_status_log;
 
@@ -21,9 +21,9 @@ BEGIN
     DECLARE v_total DECIMAL(12,2);
     DECLARE v_paid  DECIMAL(12,2);
 
-    SELECT baseAmount + fpaAmount + gstAmount + tankerArrears
+    SELECT COALESCE(SUM(ROUND(units * unitRate, 2)), 0)
       INTO v_total
-      FROM Bill WHERE billId = NEW.billId;
+      FROM BillLineItem WHERE billId = NEW.billId;
 
     SELECT COALESCE(SUM(allocatedAmount), 0)
       INTO v_paid
@@ -35,73 +35,95 @@ BEGIN
     END IF;
 END$$
 
--- 2. Meter reading validation (INSERT): auto-fill previous reading,
---    current >= previous, one reading per connection per month
+-- 2. Meter reading monotonic check against prior/next month (INSERT)
 CREATE TRIGGER trg_validate_meter_reading
 BEFORE INSERT ON MeterReading
 FOR EACH ROW
 BEGIN
     DECLARE v_prev DECIMAL(12,2);
+    DECLARE v_next DECIMAL(12,2);
+
     SET NEW.readingMonth = DATE_FORMAT(NEW.readingMonth, '%Y-%m-01');
 
-    IF EXISTS (SELECT 1 FROM MeterReading
-               WHERE connectionId = NEW.connectionId
-                 AND readingMonth = NEW.readingMonth) THEN
-        SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'A reading already exists for this connection and month';
-    END IF;
-
-    IF NEW.previousReading IS NULL THEN
-        SET v_prev = (SELECT currentReading
-                        FROM MeterReading
-                       WHERE connectionId = NEW.connectionId
-                         AND readingMonth < NEW.readingMonth
-                       ORDER BY readingMonth DESC LIMIT 1);
-        SET NEW.previousReading = COALESCE(v_prev, 0);
-    END IF;
-
-    IF NEW.currentReading < NEW.previousReading THEN
+    SET v_prev = (SELECT currentReading FROM MeterReading
+                   WHERE connectionId = NEW.connectionId
+                     AND readingMonth < NEW.readingMonth
+                   ORDER BY readingMonth DESC LIMIT 1);
+    IF v_prev IS NOT NULL AND NEW.currentReading < v_prev THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'Current reading cannot be below previous reading';
     END IF;
+
+    SET v_next = (SELECT currentReading FROM MeterReading
+                   WHERE connectionId = NEW.connectionId
+                     AND readingMonth > NEW.readingMonth
+                   ORDER BY readingMonth ASC LIMIT 1);
+    IF v_next IS NOT NULL AND NEW.currentReading > v_next THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Current reading cannot exceed a later month reading';
+    END IF;
 END$$
 
--- 2b. Same validation on UPDATE (MySQL needs one trigger per event)
+-- 2b. Meter reading monotonic check (UPDATE)
 CREATE TRIGGER trg_validate_meter_reading_upd
 BEFORE UPDATE ON MeterReading
 FOR EACH ROW
 BEGIN
-    IF NEW.currentReading < NEW.previousReading THEN
+    DECLARE v_prev DECIMAL(12,2);
+    DECLARE v_next DECIMAL(12,2);
+
+    SET NEW.readingMonth = DATE_FORMAT(NEW.readingMonth, '%Y-%m-01');
+
+    SET v_prev = (SELECT currentReading FROM MeterReading
+                   WHERE connectionId = NEW.connectionId
+                     AND readingMonth < NEW.readingMonth
+                     AND readingId <> NEW.readingId
+                   ORDER BY readingMonth DESC LIMIT 1);
+    IF v_prev IS NOT NULL AND NEW.currentReading < v_prev THEN
         SIGNAL SQLSTATE '45000'
             SET MESSAGE_TEXT = 'Current reading cannot be below previous reading';
     END IF;
-END$$
 
--- 3. One tariff version per provider + category + effective date
-CREATE TRIGGER trg_prevent_overlapping_tariff
-BEFORE INSERT ON Tariff
-FOR EACH ROW
-BEGIN
-    IF EXISTS (SELECT 1 FROM Tariff
-               WHERE providerId = NEW.providerId
-                 AND consumerCategory = NEW.consumerCategory
-                 AND effectiveDate = NEW.effectiveDate) THEN
+    SET v_next = (SELECT currentReading FROM MeterReading
+                   WHERE connectionId = NEW.connectionId
+                     AND readingMonth > NEW.readingMonth
+                     AND readingId <> NEW.readingId
+                   ORDER BY readingMonth ASC LIMIT 1);
+    IF v_next IS NOT NULL AND NEW.currentReading > v_next THEN
         SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'A tariff for this provider/category already starts on this date';
+            SET MESSAGE_TEXT = 'Current reading cannot exceed a later month reading';
     END IF;
 END$$
 
-CREATE TRIGGER trg_prevent_overlapping_tariff_upd
-BEFORE UPDATE ON Tariff
+-- 3. Reject overlapping unit ranges within the same Tariff
+CREATE TRIGGER trg_validate_tariff_slab_overlap
+BEFORE INSERT ON TariffSlab
 FOR EACH ROW
 BEGIN
-    IF EXISTS (SELECT 1 FROM Tariff
-               WHERE providerId = NEW.providerId
-                 AND consumerCategory = NEW.consumerCategory
-                 AND effectiveDate = NEW.effectiveDate
-                 AND tariffId <> NEW.tariffId) THEN
+    IF EXISTS (
+        SELECT 1 FROM TariffSlab
+         WHERE tariffId = NEW.tariffId
+           AND NEW.minUnits <= COALESCE(maxUnits, 2147483647)
+           AND COALESCE(NEW.maxUnits, 2147483647) >= minUnits
+    ) THEN
         SIGNAL SQLSTATE '45000'
-            SET MESSAGE_TEXT = 'A tariff for this provider/category already starts on this date';
+            SET MESSAGE_TEXT = 'Overlapping tariff slab unit range';
+    END IF;
+END$$
+
+CREATE TRIGGER trg_validate_tariff_slab_overlap_upd
+BEFORE UPDATE ON TariffSlab
+FOR EACH ROW
+BEGIN
+    IF EXISTS (
+        SELECT 1 FROM TariffSlab
+         WHERE tariffId = NEW.tariffId
+           AND slabNumber <> NEW.slabNumber
+           AND NEW.minUnits <= COALESCE(maxUnits, 2147483647)
+           AND COALESCE(NEW.maxUnits, 2147483647) >= minUnits
+    ) THEN
+        SIGNAL SQLSTATE '45000'
+            SET MESSAGE_TEXT = 'Overlapping tariff slab unit range';
     END IF;
 END$$
 
