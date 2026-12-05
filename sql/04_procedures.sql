@@ -62,7 +62,7 @@ BEGIN
     SET @p_failed = 0;
 
     CREATE TABLE #tmp_billing_log (
-        lineNo  INT IDENTITY(1,1) PRIMARY KEY,
+        logId   INT IDENTITY(1,1) PRIMARY KEY,
         message VARCHAR(255)
     );
 
@@ -227,7 +227,7 @@ BEGIN
     INSERT INTO #tmp_billing_log (message)
     VALUES (CONCAT('Summary: ', @p_generated, ' generated, ', @p_skipped, ' skipped, ', @p_failed, ' failed'));
 
-    SELECT message FROM #tmp_billing_log ORDER BY lineNo;
+    SELECT message FROM #tmp_billing_log ORDER BY logId;
 END;
 GO
 
