@@ -50,9 +50,10 @@ SELECT  b.billId,
         COALESCE(pa.paidAmount, 0)                                      AS paidAmount,
         COALESCE(li.totalAmount, 0) - COALESCE(pa.paidAmount, 0)        AS balanceDue,
         CASE
-            WHEN COALESCE(pa.paidAmount, 0) <= 0 THEN 'Unpaid'
-            WHEN COALESCE(pa.paidAmount, 0) < COALESCE(li.totalAmount, 0) THEN 'Partially Paid'
-            ELSE 'Paid'
+            WHEN COALESCE(pa.paidAmount, 0) >= COALESCE(li.totalAmount, 0) THEN 'Paid'
+            WHEN COALESCE(pa.paidAmount, 0) > 0 THEN 'Partially Paid'
+            WHEN b.dueDate < CURDATE() THEN 'Overdue'
+            ELSE 'Unpaid'
         END                                                             AS status
 FROM Bill b
 LEFT JOIN (SELECT billId, SUM(ROUND(units * unitRate, 2)) AS totalAmount

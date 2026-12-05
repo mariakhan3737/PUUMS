@@ -6,7 +6,8 @@ from PyQt5.QtWidgets import (QComboBox, QDateEdit, QDoubleSpinBox, QFormLayout, 
 
 from app.db import DBError
 from app.portals.portal_base import PortalWindow
-from app.ui.ui_common import error, fill_table, fmt, info, kpi_card, make_table, secondary, selected_row, title
+from app.ui.ui_common import (error, fill_table, fmt, info, kpi_card, make_table,
+                       secondary, selected_row, show_complaint_history, title)
 
 
 class EmployeePortal(PortalWindow):
@@ -221,6 +222,7 @@ class DispatchUpdateTab(QWidget):
         cl = QVBoxLayout(cbox)
         self.cmp_table = make_table()
         self.cmp_table.itemSelectionChanged.connect(self._pick_complaint)
+        self.cmp_table.doubleClicked.connect(self.view_history)
         cl.addWidget(self.cmp_table)
         crow = QHBoxLayout()
         self.cmp_status = QComboBox()
@@ -229,10 +231,13 @@ class DispatchUpdateTab(QWidget):
         self.cmp_notes.setPlaceholderText("Resolution / progress notes...")
         upd_btn = QPushButton("Update Complaint")
         upd_btn.clicked.connect(self.update_complaint)
+        hist_btn = secondary(QPushButton("Audit History"))
+        hist_btn.clicked.connect(self.view_history)
         crow.addWidget(QLabel("Status"))
         crow.addWidget(self.cmp_status)
         crow.addWidget(self.cmp_notes, 1)
         crow.addWidget(upd_btn)
+        crow.addWidget(hist_btn)
         cl.addLayout(crow)
         split.addWidget(cbox)
 
@@ -348,3 +353,10 @@ class DispatchUpdateTab(QWidget):
             self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
+
+    def view_history(self):
+        row = selected_row(self.cmp_table)
+        if not row:
+            info(self, "Select a complaint first.")
+            return
+        show_complaint_history(self, self.p.db, row[0])

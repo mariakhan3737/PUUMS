@@ -3,6 +3,7 @@ import json
 from decimal import Decimal
 
 from PyQt5.QtCore import QDate, Qt
+from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox,
                              QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
                              QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
@@ -10,7 +11,7 @@ from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSp
 from app.db import DBError
 from app.portals.portal_base import PortalWindow
 from app.ui.ui_common import (error, fill_table, fmt, info, make_table,
-                       secondary, selected_row, title)
+                       secondary, selected_row, show_complaint_history, title)
 
 
 class CitizenPortal(PortalWindow):
@@ -86,6 +87,9 @@ class DashboardTab(QWidget):
                 "ORDER BY billingMonth DESC, utility", (uid,))
             fill_table(self.bills, ["Bill #", "Utility", "Provider", "Billing Month", "Amount (Rs.)",
                                     "Balance (Rs.)", "Due Date", "Status"], rows)
+            for r, row in enumerate(rows):
+                if row[7] == "Overdue":
+                    self.bills.item(r, 7).setForeground(QColor("#b91c1c"))
         except DBError as e:
             error(self, e)
 
@@ -663,9 +667,13 @@ class ComplaintsTab(QWidget):
         f.addRow(submit)
         lay.addWidget(box)
 
-        lay.addWidget(QLabel("<b>My Complaints History</b>"))
+        lay.addWidget(QLabel("<b>My Complaints History</b> (double-click to view status audit)"))
         self.table = make_table()
+        self.table.doubleClicked.connect(self.view_history)
         lay.addWidget(self.table)
+        hist = secondary(QPushButton("View Audit History"))
+        hist.clicked.connect(self.view_history)
+        lay.addWidget(hist)
 
     def refresh(self):
         uid = self.p.user["userId"]
@@ -714,3 +722,10 @@ class ComplaintsTab(QWidget):
             self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
+
+    def view_history(self):
+        row = selected_row(self.table)
+        if not row:
+            info(self, "Select a complaint first.")
+            return
+        show_complaint_history(self, self.p.db, row[0])

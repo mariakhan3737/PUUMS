@@ -4,7 +4,7 @@ from decimal import Decimal
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtGui import QFont
-from PyQt5.QtWidgets import (QAbstractItemView, QDockWidget, QFrame, QHBoxLayout,
+from PyQt5.QtWidgets import (QAbstractItemView, QDialog, QDockWidget, QFrame, QHBoxLayout,
                              QHeaderView, QLabel, QMessageBox, QPlainTextEdit,
                              QPushButton, QTableWidget, QTableWidgetItem,
                              QVBoxLayout, QWidget)
@@ -102,6 +102,29 @@ def info(parent, msg):
 def secondary(btn):
     btn.setProperty("secondary", True)
     return btn
+
+
+def show_complaint_history(parent, database, ticket_id):
+    """Popup showing trg_complaint_status_log entries for a complaint."""
+    try:
+        _, rows = database.query(
+            "SELECT COALESCE(oldStatus, '-'), newStatus, changedAt "
+            "FROM ComplaintStatusLog WHERE ticketId = %s ORDER BY changedAt DESC", (ticket_id,))
+    except db.DBError as e:
+        error(parent, e)
+        return
+    d = QDialog(parent)
+    d.setWindowTitle(f"Complaint #{ticket_id} Audit History")
+    d.resize(480, 260)
+    lay = QVBoxLayout(d)
+    lay.addLayout(title(f"Ticket #{ticket_id} Status Audit", "Populated automatically by trg_complaint_status_log"))
+    t = make_table()
+    fill_table(t, ["Old Status", "New Status", "Changed At"], rows)
+    lay.addWidget(t)
+    close = secondary(QPushButton("Close"))
+    close.clicked.connect(d.accept)
+    lay.addWidget(close)
+    d.exec_()
 
 
 class PlaceholderTab(QWidget):
