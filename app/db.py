@@ -2,6 +2,7 @@
 import datetime
 import hashlib
 import hmac
+import os
 import re
 import secrets
 
@@ -11,6 +12,8 @@ from app import config
 
 _listeners = []
 _PBKDF2_ITERS = 100_000
+_RESOLVED_SERVER = None
+_DEFAULT_SERVERS = (r"localhost\SQLEXPRESS", "localhost", r"(localdb)\MSSQLLocalDB")
 
 
 def hash_password(password: str) -> str:
@@ -69,8 +72,9 @@ def _clean_error(exc: Exception) -> str:
     return cleaned or str(exc)
 
 
-def connection_string(database: str | None = None) -> str:
+def connection_string(database: str | None = None, server: str | None = None) -> str:
     db_name = database or config.DB_NAME
+    srv = server or _RESOLVED_SERVER or os.environ.get("PUUMS_DB_SERVER") or config.DB_SERVER or _DEFAULT_SERVERS[0]
     driver = config.DB_DRIVER
     available = pyodbc.drivers()
     if driver not in available:
@@ -80,9 +84,26 @@ def connection_string(database: str | None = None) -> str:
                 break
     trust = "TrustServerCertificate=yes;" if "18" in driver else ""
     if config.USE_WINDOWS_AUTH:
-        return f"DRIVER={{{driver}}};SERVER={config.DB_SERVER};DATABASE={db_name};Trusted_Connection=yes;{trust}"
-    return (f"DRIVER={{{driver}}};SERVER={config.DB_SERVER};DATABASE={db_name};"
+        return f"DRIVER={{{driver}}};SERVER={srv};DATABASE={db_name};Trusted_Connection=yes;{trust}"
+    return (f"DRIVER={{{driver}}};SERVER={srv};DATABASE={db_name};"
             f"UID={config.DB_USER};PWD={config.DB_PASSWORD};{trust}")
+
+
+def connect_sql_server(database: str | None = None, autocommit: bool = True):
+    """Connect using configured server, or auto-detect local SQL Server instance."""
+    global _RESOLVED_SERVER
+    explicit = os.environ.get("PUUMS_DB_SERVER") or config.DB_SERVER
+    candidates = (explicit,) if explicit else ((_RESOLVED_SERVER,) if _RESOLVED_SERVER else _DEFAULT_SERVERS)
+    last_err = None
+    for srv in candidates:
+        try:
+            conn = pyodbc.connect(connection_string(database=database, server=srv),
+                                  autocommit=autocommit, timeout=3)
+            _RESOLVED_SERVER = srv
+            return conn
+        except pyodbc.Error as e:
+            last_err = e
+    raise last_err
 
 
 class DBError(Exception):
@@ -91,7 +112,7 @@ class DBError(Exception):
 
 class Database:
     def __init__(self):
-        self.conn = pyodbc.connect(connection_string(), autocommit=True)
+        self.conn = connect_sql_server(autocommit=True)
 
     def _run(self, cur, sql, params=None):
         _emit(_format_sql(sql, params))

@@ -9,8 +9,7 @@ from pathlib import Path
 
 import pyodbc
 
-from app import config
-from app.db import connection_string
+from app import db as db_mod
 
 SQL_DIR = Path(__file__).resolve().parent / "sql"
 FILES = ["01_schema.sql", "02_triggers.sql", "03_views.sql", "04_procedures.sql", "05_seed.sql"]
@@ -23,8 +22,9 @@ def split_go_batches(text: str):
 
 
 def main():
-    print(f"Connecting to SQL Server ({config.DB_SERVER})...")
-    conn = pyodbc.connect(connection_string(database="master"), autocommit=True)
+    print("Connecting to SQL Server (auto-detecting local instance)...")
+    conn = db_mod.connect_sql_server(database="master", autocommit=True)
+    print(f"Connected to {db_mod._RESOLVED_SERVER}")
     cur = conn.cursor()
     try:
         for fname in FILES:
