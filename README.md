@@ -81,13 +81,244 @@ The **"SQL executed by this screen"** panel at the bottom of every portal prints
 
 ## 5. ERD & Relational Schema Diagrams (21 Tables · Strictly 3NF · Zero Circular FKs)
 
-> Click either diagram on GitHub to open and zoom at full vector sharpness. See [Usage_Documentation.md](Usage_Documentation.md) for the step-by-step viva walkthrough.
+> GitHub renders both Mermaid diagrams natively with built-in pan & zoom (white background in Light Mode). See [Usage_Documentation.md](Usage_Documentation.md) for the step-by-step viva walkthrough.
 
-### Entity-Relationship Diagram (Crow's Foot)
-![PUUMS Entity-Relationship Diagram](docs/erd.svg)
+### Entity-Relationship Diagram (Conceptual)
+```mermaid
+erDiagram
+    City ||--o{ Region : contains
+    Users ||--o| EmployeeProfile : "is staff"
+    Provider ||--o{ EmployeeProfile : employs
+    Region ||--o{ EmployeeProfile : "assigned to"
 
-### Relational Schema Diagram (All 21 Tables & 27 Foreign Keys)
-![PUUMS Relational Schema Diagram](docs/relational_schema.svg)
+    Users ||--o{ Premise : owns
+    Region ||--o{ Premise : locates
+    Premise ||--o{ ServiceConnection : has
+    Provider ||--o{ ServiceConnection : supplies
+
+    Provider ||--o{ Tariff : defines
+    Tariff ||--o{ TariffSlab : "has slabs"
+
+    ServiceConnection ||--o{ MeterReading : records
+    EmployeeProfile ||--o{ MeterReading : "read by"
+
+    ServiceConnection ||--o{ Bill : billed
+    Bill ||--o{ BillLineItem : "breaks into"
+    Payment ||--o{ PaymentAllocation : allocates
+    Bill ||--o{ PaymentAllocation : "settled by"
+    Users ||--o{ PaymentAttemptLog : "failed attempts"
+
+    Provider ||--o{ BillingRun : "run for"
+    Users ||--o{ BillingRun : "triggered by"
+
+    Provider ||--o{ TankerRate : "prices tankers"
+    EmployeeProfile ||--o{ Tanker : drives
+    Premise ||--o{ TankerRequest : "delivered to"
+    TankerRate ||--o{ TankerRequest : "priced at"
+    Tanker ||--o{ TankerRequest : fulfills
+
+    ServiceConnection ||--o{ Complaint : "reported on"
+    EmployeeProfile ||--o{ Complaint : "assigned to"
+    Complaint ||--o{ ComplaintStatusLog : audits
+```
+
+### Relational Schema Diagram (All 21 Tables, Columns & Keys)
+```mermaid
+erDiagram
+    City {
+        INT cityId PK
+        VARCHAR cityName UK
+        VARCHAR province UK
+    }
+    Region {
+        INT regionId PK
+        VARCHAR regionName UK
+        INT cityId FK
+    }
+    Provider {
+        INT providerId PK
+        VARCHAR providerName UK
+        VARCHAR utilityType
+        VARCHAR contactPhone
+        VARCHAR department
+    }
+    Users {
+        INT userId PK
+        CHAR cnic UK
+        VARCHAR firstName
+        VARCHAR lastName
+        VARCHAR phone
+        VARCHAR email UK
+        VARCHAR passwordHash
+        VARCHAR role
+        DATETIME2 createdAt
+        DATETIME2 lastLogin
+    }
+    EmployeeProfile {
+        INT userId PK,FK
+        VARCHAR jobTitle
+        INT providerId FK
+        INT regionId FK
+    }
+    Premise {
+        INT premiseId PK
+        VARCHAR houseNo
+        VARCHAR street
+        VARCHAR area
+        VARCHAR premiseType
+        INT ownerUserId FK
+        INT regionId FK
+    }
+    ServiceConnection {
+        INT connectionId PK
+        VARCHAR consumerNo UK
+        VARCHAR meterNo UK
+        DATE connectionDate
+        VARCHAR status
+        INT premiseId FK
+        INT providerId FK
+    }
+    Tariff {
+        INT tariffId PK
+        VARCHAR consumerCategory
+        DECIMAL fixedCharges
+        DECIMAL fpaRate
+        DECIMAL gstPercent
+        DATE effectiveDate
+        INT providerId FK
+    }
+    TariffSlab {
+        INT tariffId PK,FK
+        INT slabNumber PK
+        INT minUnits
+        INT maxUnits
+        DECIMAL ratePerUnit
+    }
+    MeterReading {
+        INT readingId PK
+        DATE readingMonth
+        DATE readingDate
+        DECIMAL currentReading
+        INT connectionId FK
+        INT recordedByUserId FK
+    }
+    Bill {
+        INT billId PK
+        DATE billingMonth
+        DATE issueDate
+        DATE dueDate
+        INT occVersion
+        INT connectionId FK
+    }
+    BillLineItem {
+        INT billId PK,FK
+        INT itemNo PK
+        VARCHAR chargeType
+        VARCHAR chargeDescription
+        DECIMAL units
+        DECIMAL unitRate
+    }
+    Payment {
+        INT paymentId PK
+        DATETIME2 paymentDate
+        VARCHAR paymentMethod
+    }
+    PaymentAllocation {
+        INT allocationId PK
+        INT paymentId FK
+        INT billId FK
+        DECIMAL allocatedAmount
+        DATETIME2 allocationDate
+    }
+    PaymentAttemptLog {
+        INT attemptId PK
+        INT userId FK
+        DECIMAL attemptedAmount
+        VARCHAR paymentMethod
+        VARCHAR errorReason
+        DATETIME2 attemptedAt
+    }
+    BillingRun {
+        INT runId PK
+        DATE billingMonth
+        INT providerId FK
+        INT billsGenerated
+        INT billsSkipped
+        INT billsFailed
+        INT runByUserId FK
+        DATETIME2 runAt
+    }
+    TankerRate {
+        INT tankerRateId PK
+        INT providerId FK
+        INT capacityLiters
+        DECIMAL baseFlatRate
+        DECIMAL urgencySurcharge
+        DATE effectiveDate
+    }
+    Tanker {
+        VARCHAR vehicleNo PK
+        INT capacityLiters
+        VARCHAR status
+        DATE lastMaintenanceDate
+        INT driverUserId FK
+    }
+    TankerRequest {
+        INT requestId PK
+        DATE deliveryDate
+        VARCHAR urgency
+        VARCHAR status
+        BIT isBilled
+        INT premiseId FK
+        INT tankerRateId FK
+        VARCHAR vehicleNo FK
+    }
+    Complaint {
+        INT ticketId PK
+        VARCHAR category
+        DATETIME2 filingDate
+        NVARCHAR description
+        VARCHAR status
+        NVARCHAR resolutionNotes
+        INT connectionId FK
+        INT assignedEmployeeId FK
+    }
+    ComplaintStatusLog {
+        INT logId PK
+        INT ticketId FK
+        VARCHAR oldStatus
+        VARCHAR newStatus
+        DATETIME2 changedAt
+    }
+
+    City ||--o{ Region : contains
+    Users ||--o| EmployeeProfile : "is staff"
+    Provider ||--o{ EmployeeProfile : employs
+    Region ||--o{ EmployeeProfile : "assigned to"
+    Users ||--o{ Premise : owns
+    Region ||--o{ Premise : locates
+    Premise ||--o{ ServiceConnection : has
+    Provider ||--o{ ServiceConnection : supplies
+    Provider ||--o{ Tariff : defines
+    Tariff ||--o{ TariffSlab : "has slabs"
+    ServiceConnection ||--o{ MeterReading : records
+    EmployeeProfile ||--o{ MeterReading : "read by"
+    ServiceConnection ||--o{ Bill : billed
+    Bill ||--o{ BillLineItem : "breaks into"
+    Payment ||--o{ PaymentAllocation : allocates
+    Bill ||--o{ PaymentAllocation : "settled by"
+    Users ||--o{ PaymentAttemptLog : "failed attempts"
+    Provider ||--o{ BillingRun : "run for"
+    Users ||--o{ BillingRun : "triggered by"
+    Provider ||--o{ TankerRate : "prices tankers"
+    EmployeeProfile ||--o{ Tanker : drives
+    Premise ||--o{ TankerRequest : "delivered to"
+    TankerRate ||--o{ TankerRequest : "priced at"
+    Tanker ||--o{ TankerRequest : fulfills
+    ServiceConnection ||--o{ Complaint : "reported on"
+    EmployeeProfile ||--o{ Complaint : "assigned to"
+    Complaint ||--o{ ComplaintStatusLog : audits
+```
 
 ### Key 3NF & Cycle-Free Redesign Decisions
 
