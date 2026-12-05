@@ -79,7 +79,17 @@ The **"SQL executed by this screen"** panel at the bottom of every portal prints
    - Analytics: KPIs, heatmap, outstanding debt.
 6. **SQL (2 min)** – open `sql/06_demo_queries.sql` in Workbench; Section B shows every trigger/constraint rejecting bad data.
 
-## 5. 3NF & Cycle-Free Schema Redesign (21 tables)
+## 5. ERD & Relational Schema Diagrams (21 Tables · Strictly 3NF · Zero Circular FKs)
+
+> Click either diagram on GitHub to open and zoom at full vector sharpness. See [Usage_Documentation.md](Usage_Documentation.md) for the step-by-step viva walkthrough.
+
+### Entity-Relationship Diagram (Crow's Foot)
+![PUUMS Entity-Relationship Diagram](docs/erd.svg)
+
+### Relational Schema Diagram (All 21 Tables & 27 Foreign Keys)
+![PUUMS Relational Schema Diagram](docs/relational_schema.svg)
+
+### Key 3NF & Cycle-Free Redesign Decisions
 
 | Change | Why |
 |---|---|
