@@ -1,16 +1,15 @@
-"""CustomerPortal: Screens 3, 14, 13, 4 (transaction), 16. Screens 5 and 15
-are placeholders for the final milestone."""
+"""CustomerPortal: Screens 3, 14, 13, 4 (transaction), 16, 5 (tankers), 15 (complaints)."""
 import json
 from decimal import Decimal
 
 from PyQt5.QtCore import QDate, Qt
 from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QDialog, QDoubleSpinBox,
                              QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
-                             QLineEdit, QPushButton, QVBoxLayout, QWidget)
+                             QLineEdit, QPlainTextEdit, QPushButton, QVBoxLayout, QWidget)
 
 from app.db import DBError
 from app.portals.portal_base import PortalWindow
-from app.ui.ui_common import (PlaceholderTab, error, fill_table, fmt, info, make_table,
+from app.ui.ui_common import (error, fill_table, fmt, info, make_table,
                        secondary, selected_row, title)
 
 
@@ -21,18 +20,14 @@ class CitizenPortal(PortalWindow):
         self.connections = ConnectionsTab(self)
         self.payment = PaymentTab(self)
         self.ledger = LedgerTab(self)
+        self.tankers = TankerBookingTab(self)
+        self.complaints = ComplaintsTab(self)
         self.tabs.addTab(self.dashboard, "Dashboard && Bills")
         self.tabs.addTab(self.connections, "My Utility Connections")
         self.tabs.addTab(self.payment, "Consolidated Payment")
         self.tabs.addTab(self.ledger, "Transaction Ledger")
-        self.tabs.addTab(PlaceholderTab(5, "Tanker Booking",
-                         ["TankerRequest / TankerRate tables",
-                          "sp_AssignTanker, trg_tanker_status_sync",
-                          "cost = TankerRate.baseFlatRate (+ urgencySurcharge)"]), "Tanker Booking")
-        self.tabs.addTab(PlaceholderTab(15, "Helpdesk & Complaints",
-                         ["Complaint table + ComplaintStatusLog",
-                          "trg_complaint_status_log (audit of every status change)"]),
-                         "Helpdesk Complaints")
+        self.tabs.addTab(self.tankers, "Tanker Booking")
+        self.tabs.addTab(self.complaints, "Helpdesk Complaints")
         self.dashboard.refresh()
 
     def open_payment_for(self, bill_id):
@@ -73,22 +68,22 @@ class DashboardTab(QWidget):
         lay.addLayout(row)
 
     def refresh(self):
-        db, cnic = self.p.db, self.p.user["cnic"]
+        db, uid = self.p.db, self.p.user["userId"]
         try:
-            c = db.one("SELECT firstName, lastName, cnic, phone, email FROM Citizen WHERE cnic=%s", (cnic,))
+            c = db.one("SELECT firstName, lastName, cnic, phone, email FROM Users WHERE userId=%s", (uid,))
             self.profile.setText(f"{c[0]} {c[1]}   ·   CNIC {c[2]}   ·   {c[3] or ''}   ·   {c[4] or ''}")
             _, rows = db.query(
-                "SELECT p.address, p.premiseType, r.regionName, "
+                "SELECT pa.fullAddress, pa.premiseType, pa.regionName, "
                 "       COUNT(sc.connectionId) AS activeConnections "
-                "FROM Premise p JOIN Region r ON r.regionId = p.regionId "
-                "LEFT JOIN ServiceConnection sc ON sc.premiseId = p.premiseId AND sc.status = 'Active' "
-                "WHERE p.cnic = %s GROUP BY p.premiseId, p.address, p.premiseType, r.regionName", (cnic,))
+                "FROM vw_PremiseAddress pa "
+                "LEFT JOIN ServiceConnection sc ON sc.premiseId = pa.premiseId AND sc.status = 'Active' "
+                "WHERE pa.ownerUserId = %s GROUP BY pa.premiseId, pa.fullAddress, pa.premiseType, pa.regionName", (uid,))
             fill_table(self.premises, ["Address", "Premise Type", "Region", "Active Connections"], rows)
             _, rows = db.query(
                 "SELECT billId, utility, provider, DATE_FORMAT(billingMonth, '%%b %%Y'), totalAmount, "
                 "       balanceDue, dueDate, status "
-                "FROM vw_CitizenActiveBills WHERE cnic = %s "
-                "ORDER BY billingMonth DESC, utility", (cnic,))
+                "FROM vw_CitizenActiveBills WHERE userId = %s "
+                "ORDER BY billingMonth DESC, utility", (uid,))
             fill_table(self.bills, ["Bill #", "Utility", "Provider", "Billing Month", "Amount (Rs.)",
                                     "Balance (Rs.)", "Due Date", "Status"], rows)
         except DBError as e:
@@ -214,7 +209,7 @@ class ConnectionsTab(QWidget):
                 "FROM ServiceConnection sc "
                 "JOIN Premise p   ON p.premiseId   = sc.premiseId "
                 "JOIN Provider pr ON pr.providerId = sc.providerId "
-                "WHERE p.cnic = %s ORDER BY p.premiseId, pr.providerId", (self.p.user["cnic"],))
+                "WHERE p.ownerUserId = %s ORDER BY p.premiseId, pr.providerId", (self.p.user["userId"],))
             fill_table(self.table, ["ID", "Provider", "Utility", "Consumer No.", "Meter No.",
                                     "Premise", "Status", "Connection Date"], rows)
         except DBError as e:
@@ -229,6 +224,7 @@ class ConnectionsTab(QWidget):
             self.p.db.execute("UPDATE ServiceConnection SET status = %s WHERE connectionId = %s",
                               (status, row[0]))
             self.refresh()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
 
@@ -252,11 +248,12 @@ class ConnectionsTab(QWidget):
             return
         try:
             self.p.db.execute(
-                "INSERT INTO Premise (address, houseNo, street, area, premiseType, cnic, regionId) "
-                "VALUES (CONCAT('House ', %s, ', ', %s, ', ', %s), %s, %s, %s, %s, %s, %s)",
-                (house.text(), street.text(), area.text(), house.text(), street.text(), area.text(),
-                 ptype.currentText(), self.p.user["cnic"], region.currentData()))
+                "INSERT INTO Premise (houseNo, street, area, premiseType, ownerUserId, regionId) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (house.text().strip(), street.text().strip(), area.text().strip(),
+                 ptype.currentText(), self.p.user["userId"], region.currentData()))
             self.refresh()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
 
@@ -266,8 +263,8 @@ class ConnectionsTab(QWidget):
         f = QFormLayout(d)
         premise, provider = QComboBox(), QComboBox()
         consumer, meter = QLineEdit(), QLineEdit()
-        _, prem = self.p.db.query("SELECT premiseId, address FROM Premise WHERE cnic = %s",
-                                  (self.p.user["cnic"],))
+        _, prem = self.p.db.query("SELECT premiseId, fullAddress FROM vw_PremiseAddress WHERE ownerUserId = %s",
+                                  (self.p.user["userId"],))
         for pid, addr in prem:
             premise.addItem(addr, pid)
         _, provs = self.p.db.query("SELECT providerId, CONCAT(providerName, ' - ', utilityType) "
@@ -288,6 +285,7 @@ class ConnectionsTab(QWidget):
                 "VALUES (%s, %s, CURDATE(), 'Active', %s, %s)",
                 (consumer.text().strip(), meter.text().strip(), premise.currentData(), provider.currentData()))
             self.refresh()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
 
@@ -355,8 +353,8 @@ class PaymentTab(QWidget):
             _, rows = self.p.db.query(
                 "SELECT billId, utility, provider, DATE_FORMAT(billingMonth, '%%b %%Y'), dueDate, "
                 "       balanceDue, occVersion "
-                "FROM vw_CitizenActiveBills WHERE cnic = %s AND balanceDue > 0 "
-                "ORDER BY dueDate", (self.p.user["cnic"],))
+                "FROM vw_CitizenActiveBills WHERE userId = %s AND balanceDue > 0 "
+                "ORDER BY dueDate", (self.p.user["userId"],))
         except DBError as e:
             error(self, e)
             return
@@ -398,7 +396,7 @@ class PaymentTab(QWidget):
                                   (bills[0][0],))
             _, (pid, msg) = self.p.db.call(
                 "CALL sp_ProcessPayment(%s, %s, %s, %s, %s, @pid, @msg)",
-                (self.p.user["cnic"], payload, round(self.amount.value(), 2),
+                (self.p.user["userId"], payload, round(self.amount.value(), 2),
                  self.method.currentText(), self.sim_drop.isChecked()),
                 out_vars=("@pid", "@msg"))
         except DBError as e:
@@ -414,6 +412,7 @@ class PaymentTab(QWidget):
         self.sim_drop.setChecked(False)
         self.sim_occ.setChecked(False)
         self.refresh()
+        self.p.refresh_all(exclude=self)
 
 
 class ReceiptDialog(QDialog):
@@ -427,12 +426,12 @@ class ReceiptDialog(QDialog):
                 "SELECT transactionRef, paymentDate, amountPaid, paymentMethod, transactionStatus "
                 "FROM vw_PaymentLedger WHERE paymentId = %s", (payment_id,))
             _, rows = portal.db.query(
-                "SELECT pa.billId, pr.utilityType, DATE_FORMAT(b.billingMonth, '%%b %%Y'), "
-                "       pa.allocatedAmount, b.status "
-                "FROM PaymentAllocation pa JOIN Bill b ON b.billId = pa.billId "
-                "JOIN ServiceConnection sc ON sc.connectionId = b.connectionId "
+                "SELECT pa.billId, pr.utilityType, DATE_FORMAT(bb.billingMonth, '%%b %%Y'), "
+                "       pa.allocatedAmount, bb.status "
+                "FROM PaymentAllocation pa JOIN vw_BillBalance bb ON bb.billId = pa.billId "
+                "JOIN ServiceConnection sc ON sc.connectionId = bb.connectionId "
                 "JOIN Provider pr ON pr.providerId = sc.providerId "
-                "WHERE pa.paymentId = %s ORDER BY b.dueDate", (payment_id,))
+                "WHERE pa.paymentId = %s ORDER BY bb.dueDate", (payment_id,))
         except DBError as e:
             error(self, e)
             return
@@ -489,14 +488,14 @@ class LedgerTab(QWidget):
                 "SELECT paymentId, transactionRef, paymentDate, amountPaid, paymentMethod, "
                 "       allocatedBills, transactionStatus "
                 "FROM vw_PaymentLedger "
-                "WHERE cnic = %s AND DATE(paymentDate) BETWEEN %s AND %s "
+                "WHERE userId = %s AND DATE(paymentDate) BETWEEN %s AND %s "
                 "  AND (%s = 'All' OR transactionStatus = %s) "
                 "ORDER BY paymentDate DESC",
-                (self.p.user["cnic"], self.date_from.date().toPyDate(), self.date_to.date().toPyDate(),
+                (self.p.user["userId"], self.date_from.date().toPyDate(), self.date_to.date().toPyDate(),
                  status, status))
             outstanding = self.p.db.one(
-                "SELECT COALESCE(SUM(balanceDue), 0) FROM vw_CitizenActiveBills WHERE cnic = %s",
-                (self.p.user["cnic"],))[0]
+                "SELECT COALESCE(SUM(balanceDue), 0) FROM vw_CitizenActiveBills WHERE userId = %s",
+                (self.p.user["userId"],))[0]
         except DBError as e:
             error(self, e)
             return
@@ -515,3 +514,203 @@ class LedgerTab(QWidget):
             info(self, "Failed transactions were rolled back, so they have no allocations.")
             return
         ReceiptDialog(self.p, row[0]).exec_()
+
+
+# ======================================================================
+# Screen 5 - On-Demand Water Tanker Booking
+# ======================================================================
+class TankerBookingTab(QWidget):
+    def __init__(self, portal):
+        super().__init__()
+        self.p = portal
+        lay = QVBoxLayout(self)
+        lay.addLayout(title("Water Tanker Booking",
+                            "Delivered tanker charges roll onto your premise's monthly bill"))
+
+        box = QGroupBox("Book a Water Tanker")
+        f = QFormLayout(box)
+        self.premise = QComboBox()
+        self.rate = QComboBox()
+        self.rate.currentIndexChanged.connect(self._update_cost)
+        self.urgency = QComboBox()
+        self.urgency.addItems(["Standard", "Urgent"])
+        self.urgency.currentIndexChanged.connect(self._update_cost)
+        self.delivery_date = QDateEdit(QDate.currentDate().addDays(1))
+        self.delivery_date.setCalendarPopup(True)
+        self.delivery_date.setDisplayFormat("dd MMM yyyy")
+        self.cost_lbl = QLabel("Rs. 0")
+        book_btn = QPushButton("Book Tanker")
+        book_btn.clicked.connect(self.book)
+        f.addRow("Premise", self.premise)
+        f.addRow("Capacity Tier", self.rate)
+        f.addRow("Urgency", self.urgency)
+        f.addRow("Delivery Date", self.delivery_date)
+        f.addRow("Estimated Cost", self.cost_lbl)
+        f.addRow(book_btn)
+        lay.addWidget(box)
+
+        lay.addWidget(QLabel("<b>My Tanker Requests</b>"))
+        self.table = make_table()
+        lay.addWidget(self.table)
+        cancel = secondary(QPushButton("Cancel Selected Pending Request"))
+        cancel.clicked.connect(self.cancel_selected)
+        lay.addWidget(cancel)
+
+    def refresh(self):
+        uid = self.p.user["userId"]
+        try:
+            _, prems = self.p.db.query(
+                "SELECT premiseId, fullAddress FROM vw_PremiseAddress "
+                "WHERE ownerUserId = %s ORDER BY premiseId", (uid,))
+            _, rates = self.p.db.query(
+                "SELECT r.tankerRateId, pr.providerName, r.capacityLiters, r.baseFlatRate, r.urgencySurcharge "
+                "FROM TankerRate r JOIN Provider pr ON pr.providerId = r.providerId "
+                "WHERE r.effectiveDate = (SELECT MAX(r2.effectiveDate) FROM TankerRate r2 "
+                "   WHERE r2.providerId = r.providerId AND r2.capacityLiters = r.capacityLiters) "
+                "ORDER BY pr.providerName, r.capacityLiters")
+            _, rows = self.p.db.query(
+                "SELECT tr.requestId, tr.deliveryDate, pa.fullAddress, r.capacityLiters, tr.urgency, "
+                "       r.baseFlatRate + IF(tr.urgency='Urgent', r.urgencySurcharge, 0) AS cost, "
+                "       COALESCE(tr.vehicleNo, '-'), tr.status, IF(tr.isBilled, 'Yes', 'No') "
+                "FROM TankerRequest tr "
+                "JOIN vw_PremiseAddress pa ON pa.premiseId = tr.premiseId "
+                "JOIN TankerRate r ON r.tankerRateId = tr.tankerRateId "
+                "WHERE pa.ownerUserId = %s ORDER BY tr.requestId DESC", (uid,))
+        except DBError as e:
+            error(self, e)
+            return
+        self.premise.clear()
+        for pid, addr in prems:
+            self.premise.addItem(addr, pid)
+        self.rate.blockSignals(True)
+        self.rate.clear()
+        for rid, pname, cap, base, urg in rates:
+            self.rate.addItem(f"{cap:,} L · {pname} (Rs. {fmt(base)} + Rs. {fmt(urg)} urgent)", (rid, base, urg))
+        self.rate.blockSignals(False)
+        self._update_cost()
+        fill_table(self.table, ["Req #", "Delivery Date", "Premise", "Capacity (L)", "Urgency",
+                                "Cost (Rs.)", "Vehicle", "Status", "Billed"], rows)
+
+    def _update_cost(self):
+        data = self.rate.currentData()
+        if not data:
+            self.cost_lbl.setText("Rs. 0")
+            return
+        _, base, urg = data
+        total = base + (urg if self.urgency.currentText() == "Urgent" else Decimal(0))
+        self.cost_lbl.setText(f"<b>Rs. {fmt(total)}</b>")
+
+    def book(self):
+        if self.premise.currentData() is None or self.rate.currentData() is None:
+            info(self, "Add a premise and ensure tanker rates are configured first.")
+            return
+        d = self.delivery_date.date()
+        rate_id = self.rate.currentData()[0]
+        try:
+            self.p.db.execute(
+                "INSERT INTO TankerRequest (deliveryDate, urgency, status, premiseId, tankerRateId) "
+                "VALUES (%s, %s, 'Pending', %s, %s)",
+                (f"{d.year()}-{d.month():02d}-{d.day():02d}", self.urgency.currentText(),
+                 self.premise.currentData(), rate_id))
+            info(self, "Tanker request booked.")
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def cancel_selected(self):
+        row = selected_row(self.table)
+        if not row:
+            info(self, "Select a tanker request first.")
+            return
+        if row[7] != "Pending":
+            info(self, "Only Pending requests can be cancelled.")
+            return
+        try:
+            self.p.db.execute(
+                "UPDATE TankerRequest SET status = 'Cancelled' WHERE requestId = %s AND status = 'Pending'",
+                (row[0],))
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+
+# ======================================================================
+# Screen 15 - Helpdesk & Complaints
+# ======================================================================
+class ComplaintsTab(QWidget):
+    def __init__(self, portal):
+        super().__init__()
+        self.p = portal
+        lay = QVBoxLayout(self)
+        lay.addLayout(title("Helpdesk & Complaints",
+                            "Status transitions are audited automatically by trg_complaint_status_log"))
+
+        box = QGroupBox("Lodge New Complaint")
+        f = QFormLayout(box)
+        self.conn_box = QComboBox()
+        self.category = QComboBox()
+        self.category.addItems(["Outage", "Billing Error", "Meter Fault", "Leakage"])
+        self.desc = QPlainTextEdit()
+        self.desc.setMaximumHeight(80)
+        self.desc.setPlaceholderText("Describe the issue...")
+        submit = QPushButton("Submit Complaint")
+        submit.clicked.connect(self.submit)
+        f.addRow("Service Connection", self.conn_box)
+        f.addRow("Category", self.category)
+        f.addRow("Description", self.desc)
+        f.addRow(submit)
+        lay.addWidget(box)
+
+        lay.addWidget(QLabel("<b>My Complaints History</b>"))
+        self.table = make_table()
+        lay.addWidget(self.table)
+
+    def refresh(self):
+        uid = self.p.user["userId"]
+        try:
+            _, conns = self.p.db.query(
+                "SELECT sc.connectionId, CONCAT(pr.providerName, ' (', pr.utilityType, ') · ', "
+                "       sc.consumerNo, ' · ', p.area) "
+                "FROM ServiceConnection sc "
+                "JOIN Premise p   ON p.premiseId   = sc.premiseId "
+                "JOIN Provider pr ON pr.providerId = sc.providerId "
+                "WHERE p.ownerUserId = %s ORDER BY p.premiseId, pr.providerId", (uid,))
+            _, rows = self.p.db.query(
+                "SELECT c.ticketId, c.filingDate, pr.utilityType, pr.providerName, c.category, "
+                "       c.status, COALESCE(CONCAT(eu.firstName, ' ', eu.lastName), '-'), "
+                "       COALESCE(c.resolutionNotes, '') "
+                "FROM Complaint c "
+                "JOIN ServiceConnection sc ON sc.connectionId = c.connectionId "
+                "JOIN Premise p            ON p.premiseId     = sc.premiseId "
+                "JOIN Provider pr          ON pr.providerId   = sc.providerId "
+                "LEFT JOIN Users eu        ON eu.userId       = c.assignedEmployeeId "
+                "WHERE p.ownerUserId = %s ORDER BY c.filingDate DESC", (uid,))
+        except DBError as e:
+            error(self, e)
+            return
+        self.conn_box.clear()
+        for cid, label in conns:
+            self.conn_box.addItem(label, cid)
+        fill_table(self.table, ["Ticket #", "Filed", "Utility", "Provider", "Category",
+                                "Status", "Assigned To", "Resolution Notes"], rows)
+
+    def submit(self):
+        if self.conn_box.currentData() is None:
+            info(self, "Add a service connection first.")
+            return
+        text = self.desc.toPlainText().strip()
+        if not text:
+            info(self, "Please enter a complaint description.")
+            return
+        try:
+            self.p.db.execute(
+                "INSERT INTO Complaint (category, description, connectionId) VALUES (%s, %s, %s)",
+                (self.category.currentText(), text, self.conn_box.currentData()))
+            self.desc.clear()
+            info(self, "Complaint submitted.")
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)

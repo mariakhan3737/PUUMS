@@ -1,13 +1,31 @@
 """Thin database layer. Every statement the GUI runs is sent to the SQL log
 panel, so during the demo you can show the exact query behind each screen."""
 import datetime
+import hashlib
+import hmac
 import re
+import secrets
 
 import pymysql
 
 from app import config
 
 _listeners = []
+_PBKDF2_ITERS = 100_000
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_ITERS).hex()
+    return f"pbkdf2_sha256${salt}${dk}"
+
+
+def verify_password(password: str, stored: str | None) -> bool:
+    if not stored or not stored.startswith("pbkdf2_sha256$"):
+        return False
+    _, salt, expected = stored.split("$", 2)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_ITERS).hex()
+    return hmac.compare_digest(dk, expected)
 
 
 def on_sql(callback):
@@ -17,7 +35,8 @@ def on_sql(callback):
 
 def _emit(text):
     stamp = datetime.datetime.now().strftime("%H:%M:%S")
-    one_line = re.sub(r"\s+", " ", text).strip()
+    redacted = re.sub(r"pbkdf2_sha256\$[^'\s]+", "[REDACTED_HASH]", text)
+    one_line = re.sub(r"\s+", " ", redacted).strip()
     for cb in _listeners:
         cb(f"-- {stamp}\n{one_line};\n")
 

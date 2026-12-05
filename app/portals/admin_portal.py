@@ -1,4 +1,4 @@
-"""AdminPortal: Screens 9, 10, 11, 18. Screens 12 and 17 are placeholders."""
+"""AdminPortal: Screens 9, 10, 11, 12, 17, 18."""
 from PyQt5.QtCore import QDate, Qt
 from PyQt5.QtGui import QColor
 from PyQt5.QtWidgets import (QComboBox, QDateEdit, QDoubleSpinBox, QFormLayout, QGridLayout,
@@ -6,9 +6,9 @@ from PyQt5.QtWidgets import (QComboBox, QDateEdit, QDoubleSpinBox, QFormLayout, 
                              QProgressBar, QPushButton, QSplitter, QTableWidgetItem,
                              QVBoxLayout, QWidget)
 
-from app.db import DBError
+from app.db import DBError, hash_password
 from app.portals.portal_base import PortalWindow
-from app.ui.ui_common import (PlaceholderTab, error, fill_table, fmt, info, kpi_card, make_table,
+from app.ui.ui_common import (error, fill_table, fmt, info, kpi_card, make_table,
                        secondary, selected_row, title)
 
 
@@ -19,13 +19,8 @@ class AdminPortal(PortalWindow):
         self.tabs.addTab(self.analytics, "Analytics")
         self.tabs.addTab(TariffTab(self), "Tariff Management")
         self.tabs.addTab(ProviderRegionTab(self), "Provider && Region Setup")
-        self.tabs.addTab(PlaceholderTab(12, "Fleet & Staff Configuration",
-                         ["sp_ProvisionEmployee (UserAccount + Employee in one transaction)",
-                          "Tanker table (capacityTier → TankerRate, driverId → Employee)"]),
-                         "Fleet && Staff Configuration")
-        self.tabs.addTab(PlaceholderTab(17, "Tanker Rate Configuration",
-                         ["TankerRate (capacityTier, baseFlatRate, urgencySurcharge, effectiveDate)"]),
-                         "Tanker Rate Configuration")
+        self.tabs.addTab(FleetStaffTab(self), "Fleet && Staff Configuration")
+        self.tabs.addTab(TankerRatesTab(self), "Tanker Rate Configuration")
         self.tabs.addTab(BillingTab(self), "Monthly Billing Cycle")
         self.analytics.refresh()
 
@@ -267,6 +262,7 @@ class TariffTab(QWidget):
             self.p.db.transaction(stmts)
             info(self, "Tariff added.")
             self.load_list()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
 
@@ -286,6 +282,7 @@ class TariffTab(QWidget):
             self.p.db.transaction(stmts)
             info(self, "Tariff updated.")
             self.load_list()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
 
@@ -297,6 +294,7 @@ class TariffTab(QWidget):
             self.p.db.execute("DELETE FROM Tariff WHERE tariffId = %s", (self.current_tariff,))
             self.clear()
             self.load_list()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
 
@@ -370,9 +368,10 @@ class ProviderRegionTab(QWidget):
                 "GROUP BY pr.providerId, pr.providerName, pr.utilityType, pr.contactPhone, pr.department "
                 "ORDER BY pr.providerId")
             _, regs = self.p.db.query(
-                "SELECT r.regionId, r.regionName, r.city, r.province, COUNT(p.premiseId) AS premises "
-                "FROM Region r LEFT JOIN Premise p ON p.regionId = r.regionId "
-                "GROUP BY r.regionId, r.regionName, r.city, r.province ORDER BY r.regionId")
+                "SELECT r.regionId, r.regionName, c.cityName, c.province, COUNT(p.premiseId) AS premises "
+                "FROM Region r JOIN City c ON c.cityId = r.cityId "
+                "LEFT JOIN Premise p ON p.regionId = r.regionId "
+                "GROUP BY r.regionId, r.regionName, c.cityName, c.province ORDER BY r.regionId")
         except DBError as e:
             error(self, e)
             return
@@ -398,6 +397,7 @@ class ProviderRegionTab(QWidget):
         try:
             self.p.db.execute(sql, params)
             self.refresh()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)
 
@@ -424,13 +424,33 @@ class ProviderRegionTab(QWidget):
         return (self.r_name.text().strip(), self.r_city.text().strip(), self.r_prov.text().strip())
 
     def add_region(self):
-        self._run("INSERT INTO Region (regionName, city, province) VALUES (%s, %s, %s)", self._rvals())
+        name, city, prov = self._rvals()
+        try:
+            self.p.db.transaction([
+                ("INSERT INTO City (cityName, province) VALUES (%s, %s) "
+                 "ON DUPLICATE KEY UPDATE cityId = LAST_INSERT_ID(cityId)", (city, prov)),
+                ("INSERT INTO Region (regionName, cityId) VALUES (%s, LAST_INSERT_ID())", (name,)),
+            ])
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
 
     def update_region(self):
         row = selected_row(self.rtable)
-        if row:
-            self._run("UPDATE Region SET regionName=%s, city=%s, province=%s WHERE regionId=%s",
-                      self._rvals() + (row[0],))
+        if not row:
+            return
+        name, city, prov = self._rvals()
+        try:
+            self.p.db.transaction([
+                ("INSERT INTO City (cityName, province) VALUES (%s, %s) "
+                 "ON DUPLICATE KEY UPDATE cityId = LAST_INSERT_ID(cityId)", (city, prov)),
+                ("UPDATE Region SET regionName=%s, cityId=LAST_INSERT_ID() WHERE regionId=%s", (name, row[0])),
+            ])
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
 
     def delete_region(self):
         row = selected_row(self.rtable)
@@ -482,8 +502,9 @@ class BillingTab(QWidget):
     def load_history(self):
         _, rows = self.p.db.query(
             "SELECT DATE_FORMAT(br.billingMonth, '%b %Y'), COALESCE(pr.providerName, 'All'), "
-            "       br.billsGenerated, br.billsSkipped, br.billsFailed, br.runBy, br.runAt "
-            "FROM BillingRun br LEFT JOIN Provider pr ON pr.providerId = br.providerId "
+            "       br.billsGenerated, br.billsSkipped, br.billsFailed, u.email, br.runAt "
+            "FROM BillingRun br JOIN Users u ON u.userId = br.runByUserId "
+            "LEFT JOIN Provider pr ON pr.providerId = br.providerId "
             "ORDER BY br.runAt DESC")
         fill_table(self.history, ["Month", "Provider", "Generated", "Skipped", "Failed",
                                   "Run By", "Run At"], rows)
@@ -493,7 +514,7 @@ class BillingTab(QWidget):
         try:
             rows, (g, s, f) = self.p.db.call(
                 "CALL sp_GenerateMonthlyBills(%s, %s, %s, @g, @s, @f)",
-                (first_of(self.month.date()), self.provider.currentData(), self.p.user["username"]),
+                (first_of(self.month.date()), self.provider.currentData(), self.p.user["userId"]),
                 out_vars=("@g", "@s", "@f"))
         except DBError as e:
             self.progress.setValue(0)
@@ -502,3 +523,297 @@ class BillingTab(QWidget):
         self.progress.setValue(100)
         self.log.setPlainText("\n".join(r[0] for r in rows))
         self.load_history()
+        self.p.refresh_all(exclude=self)
+
+
+# ======================================================================
+# Screen 12 - Fleet & Staff Configuration (Setup Screen 3)
+# ======================================================================
+class FleetStaffTab(QWidget):
+    def __init__(self, portal):
+        super().__init__()
+        self.p = portal
+        lay = QVBoxLayout(self)
+        lay.addLayout(title("Fleet & Staff Configuration",
+                            "Manage water tanker fleet and provision staff via sp_ProvisionEmployee"))
+        split = QSplitter(Qt.Vertical)
+
+        # Top: Tanker fleet CRUD
+        fbox = QGroupBox("Water Tanker Fleet")
+        fl = QVBoxLayout(fbox)
+        frow = QHBoxLayout()
+        self.v_no = QLineEdit()
+        self.v_no.setPlaceholderText("Vehicle No (e.g. TK-305)")
+        self.v_cap = QComboBox()
+        self.v_cap.addItems(["1000", "2000", "5000"])
+        self.v_status = QComboBox()
+        self.v_status.addItems(["Available", "Busy", "Maintenance"])
+        self.v_driver = QComboBox()
+        self.v_maint = QDateEdit(QDate.currentDate())
+        self.v_maint.setCalendarPopup(True)
+        self.v_maint.setDisplayFormat("dd MMM yyyy")
+        for w in (self.v_no, self.v_cap, self.v_status, self.v_driver, self.v_maint):
+            frow.addWidget(w)
+        fl.addLayout(frow)
+        fl.addLayout(ProviderRegionTab._buttons(self.add_tanker, self.update_tanker, self.delete_tanker))
+        self.ftable = make_table()
+        self.ftable.itemSelectionChanged.connect(self.pick_tanker)
+        fl.addWidget(self.ftable)
+        split.addWidget(fbox)
+
+        # Bottom: Staff provisioning
+        sbox = QGroupBox("Staff Provisioning (Users + EmployeeProfile)")
+        sl = QVBoxLayout(sbox)
+        r1 = QHBoxLayout()
+        self.s_first, self.s_last, self.s_phone, self.s_email, self.s_pw = (
+            QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit(), QLineEdit())
+        self.s_pw.setEchoMode(QLineEdit.Password)
+        for w, ph in [(self.s_first, "First name"), (self.s_last, "Last name"),
+                      (self.s_phone, "Phone"), (self.s_email, "Email (blank for driver)"),
+                      (self.s_pw, "Password (blank for driver)")]:
+            w.setPlaceholderText(ph)
+            r1.addWidget(w)
+        sl.addLayout(r1)
+        r2 = QHBoxLayout()
+        self.s_job = QComboBox()
+        self.s_job.addItems(["Meter Reader", "Dispatcher", "Driver", "Admin"])
+        self.s_role = QComboBox()
+        self.s_role.addItems(["Employee", "Admin"])
+        self.s_prov = QComboBox()
+        self.s_reg = QComboBox()
+        prov_btn = QPushButton("Provision Staff")
+        prov_btn.clicked.connect(self.provision_staff)
+        for w in (self.s_job, self.s_role, self.s_prov, self.s_reg, prov_btn):
+            r2.addWidget(w)
+        sl.addLayout(r2)
+        self.stable = make_table()
+        sl.addWidget(self.stable)
+        split.addWidget(sbox)
+
+        lay.addWidget(split)
+
+    def refresh(self):
+        try:
+            _, drivers = self.p.db.query(
+                "SELECT u.userId, CONCAT(u.firstName, ' ', u.lastName) "
+                "FROM EmployeeProfile ep JOIN Users u ON u.userId = ep.userId "
+                "WHERE ep.jobTitle = 'Driver' ORDER BY u.firstName")
+            _, provs = self.p.db.query("SELECT providerId, providerName FROM Provider ORDER BY providerId")
+            _, regs = self.p.db.query("SELECT regionId, regionName FROM Region ORDER BY regionName")
+            _, fleet = self.p.db.query(
+                "SELECT t.vehicleNo, t.capacityLiters, t.status, "
+                "       COALESCE(CONCAT(u.firstName, ' ', u.lastName), '-'), t.lastMaintenanceDate, t.driverUserId "
+                "FROM Tanker t LEFT JOIN Users u ON u.userId = t.driverUserId ORDER BY t.vehicleNo")
+            _, staff = self.p.db.query(
+                "SELECT u.userId, CONCAT(u.firstName, ' ', u.lastName), COALESCE(u.email, '-'), "
+                "       ep.jobTitle, u.role, COALESCE(pr.providerName, 'All'), COALESCE(r.regionName, 'All') "
+                "FROM EmployeeProfile ep "
+                "JOIN Users u ON u.userId = ep.userId "
+                "LEFT JOIN Provider pr ON pr.providerId = ep.providerId "
+                "LEFT JOIN Region r ON r.regionId = ep.regionId "
+                "ORDER BY u.userId")
+        except DBError as e:
+            error(self, e)
+            return
+        self.v_driver.clear()
+        self.v_driver.addItem("No driver", None)
+        for uid, name in drivers:
+            self.v_driver.addItem(name, uid)
+        self.s_prov.clear()
+        self.s_prov.addItem("All / None", None)
+        for pid, name in provs:
+            self.s_prov.addItem(name, pid)
+        self.s_reg.clear()
+        self.s_reg.addItem("All / None", None)
+        for rid, name in regs:
+            self.s_reg.addItem(name, rid)
+        fill_table(self.ftable, ["Vehicle No", "Capacity (L)", "Status", "Driver", "Last Maint.", "DriverId"],
+                   fleet, hidden=(5,))
+        fill_table(self.stable, ["ID", "Name", "Email", "Job Title", "Role", "Provider", "Region"], staff)
+
+    def pick_tanker(self):
+        row = selected_row(self.ftable)
+        if not row:
+            return
+        self.v_no.setText(row[0])
+        self.v_cap.setCurrentText(str(row[1]))
+        self.v_status.setCurrentText(row[2])
+        idx = self.v_driver.findData(row[5])
+        self.v_driver.setCurrentIndex(idx if idx >= 0 else 0)
+        if row[4]:
+            self.v_maint.setDate(QDate(row[4].year, row[4].month, row[4].day))
+
+    def _maint_date(self):
+        d = self.v_maint.date()
+        return f"{d.year()}-{d.month():02d}-{d.day():02d}"
+
+    def add_tanker(self):
+        try:
+            self.p.db.execute(
+                "INSERT INTO Tanker (vehicleNo, capacityLiters, status, lastMaintenanceDate, driverUserId) "
+                "VALUES (%s, %s, %s, %s, %s)",
+                (self.v_no.text().strip(), int(self.v_cap.currentText()), self.v_status.currentText(),
+                 self._maint_date(), self.v_driver.currentData()))
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def update_tanker(self):
+        row = selected_row(self.ftable)
+        if not row:
+            return
+        try:
+            self.p.db.execute(
+                "UPDATE Tanker SET capacityLiters=%s, status=%s, lastMaintenanceDate=%s, driverUserId=%s "
+                "WHERE vehicleNo=%s",
+                (int(self.v_cap.currentText()), self.v_status.currentText(),
+                 self._maint_date(), self.v_driver.currentData(), row[0]))
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def delete_tanker(self):
+        row = selected_row(self.ftable)
+        if not row:
+            return
+        try:
+            self.p.db.execute("DELETE FROM Tanker WHERE vehicleNo = %s", (row[0],))
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def provision_staff(self):
+        first, last = self.s_first.text().strip(), self.s_last.text().strip()
+        if not first or not last:
+            info(self, "First and last name are required.")
+            return
+        email = self.s_email.text().strip() or None
+        pw = self.s_pw.text()
+        pw_hash = hash_password(pw) if pw else None
+        try:
+            self.p.db.call(
+                "CALL sp_ProvisionEmployee(%s, %s, %s, %s, %s, %s, %s, %s, %s, @uid)",
+                (first, last, self.s_phone.text().strip() or None, email,
+                 self.s_job.currentText(), self.s_prov.currentData(), self.s_reg.currentData(),
+                 pw_hash, self.s_role.currentText()),
+                out_vars=("@uid",))
+            for w in (self.s_first, self.s_last, self.s_phone, self.s_email, self.s_pw):
+                w.clear()
+            info(self, "Staff member provisioned.")
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+
+# ======================================================================
+# Screen 17 - Tanker Rate Configuration
+# ======================================================================
+class TankerRatesTab(QWidget):
+    def __init__(self, portal):
+        super().__init__()
+        self.p = portal
+        lay = QVBoxLayout(self)
+        lay.addLayout(title("Tanker Rate Configuration",
+                            "Versioned water tanker pricing per provider and capacity tier"))
+
+        box = QGroupBox("Pricing Tier")
+        f = QFormLayout(box)
+        self.provider = QComboBox()
+        self.cap = QComboBox()
+        self.cap.addItems(["1000", "2000", "5000"])
+        self.base = QDoubleSpinBox()
+        self.base.setRange(0, 1_000_000)
+        self.base.setDecimals(2)
+        self.urg = QDoubleSpinBox()
+        self.urg.setRange(0, 1_000_000)
+        self.urg.setDecimals(2)
+        self.eff = QDateEdit(QDate.currentDate())
+        self.eff.setCalendarPopup(True)
+        self.eff.setDisplayFormat("dd MMM yyyy")
+        f.addRow("Provider", self.provider)
+        f.addRow("Capacity (L)", self.cap)
+        f.addRow("Base Flat Rate (Rs.)", self.base)
+        f.addRow("Urgency Surcharge (Rs.)", self.urg)
+        f.addRow("Effective Date", self.eff)
+        lay.addWidget(box)
+        lay.addLayout(ProviderRegionTab._buttons(self.add_rate, self.update_rate, self.delete_rate))
+
+        self.table = make_table()
+        self.table.itemSelectionChanged.connect(self.pick_rate)
+        lay.addWidget(self.table)
+
+    def refresh(self):
+        try:
+            _, provs = self.p.db.query(
+                "SELECT providerId, providerName FROM Provider "
+                "WHERE utilityType = 'Piped Water' ORDER BY providerId")
+            _, rows = self.p.db.query(
+                "SELECT r.tankerRateId, pr.providerName, r.capacityLiters, r.baseFlatRate, "
+                "       r.urgencySurcharge, r.effectiveDate, r.providerId "
+                "FROM TankerRate r JOIN Provider pr ON pr.providerId = r.providerId "
+                "ORDER BY pr.providerName, r.capacityLiters, r.effectiveDate DESC")
+        except DBError as e:
+            error(self, e)
+            return
+        self.provider.clear()
+        for pid, name in provs:
+            self.provider.addItem(name, pid)
+        fill_table(self.table, ["ID", "Provider", "Capacity (L)", "Base Rate (Rs.)",
+                                "Urgency Surcharge (Rs.)", "Effective Date", "ProviderId"],
+                   rows, hidden=(6,))
+
+    def pick_rate(self):
+        row = selected_row(self.table)
+        if not row:
+            return
+        idx = self.provider.findData(row[6])
+        if idx >= 0:
+            self.provider.setCurrentIndex(idx)
+        self.cap.setCurrentText(str(row[2]))
+        self.base.setValue(float(row[3]))
+        self.urg.setValue(float(row[4]))
+        self.eff.setDate(QDate(row[5].year, row[5].month, row[5].day))
+
+    def _vals(self):
+        d = self.eff.date()
+        return (self.provider.currentData(), int(self.cap.currentText()),
+                self.base.value(), self.urg.value(), f"{d.year()}-{d.month():02d}-{d.day():02d}")
+
+    def add_rate(self):
+        try:
+            self.p.db.execute(
+                "INSERT INTO TankerRate (providerId, capacityLiters, baseFlatRate, urgencySurcharge, effectiveDate) "
+                "VALUES (%s, %s, %s, %s, %s)", self._vals())
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def update_rate(self):
+        row = selected_row(self.table)
+        if not row:
+            return
+        try:
+            self.p.db.execute(
+                "UPDATE TankerRate SET providerId=%s, capacityLiters=%s, baseFlatRate=%s, "
+                "urgencySurcharge=%s, effectiveDate=%s WHERE tankerRateId=%s",
+                self._vals() + (row[0],))
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def delete_rate(self):
+        row = selected_row(self.table)
+        if not row:
+            return
+        try:
+            self.p.db.execute("DELETE FROM TankerRate WHERE tankerRateId = %s", (row[0],))
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)

@@ -1,31 +1,29 @@
-"""EmployeePortal: Screens 6 and 7. Screen 8 is a placeholder."""
-from PyQt5.QtCore import QDate
-from PyQt5.QtWidgets import (QDateEdit, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout,
-                             QLabel, QLineEdit, QPushButton, QVBoxLayout, QWidget)
+"""EmployeePortal: Screens 6, 7, and 8."""
+from PyQt5.QtCore import QDate, Qt
+from PyQt5.QtWidgets import (QComboBox, QDateEdit, QDoubleSpinBox, QFormLayout, QGroupBox,
+                             QHBoxLayout, QLabel, QLineEdit, QPushButton, QSplitter,
+                             QVBoxLayout, QWidget)
 
 from app.db import DBError
 from app.portals.portal_base import PortalWindow
-from app.ui.ui_common import PlaceholderTab, error, fill_table, fmt, info, kpi_card, make_table, title
+from app.ui.ui_common import error, fill_table, fmt, info, kpi_card, make_table, secondary, selected_row, title
 
 
 class EmployeePortal(PortalWindow):
     def __init__(self, database, user):
         super().__init__(database, user, "Employee Portal")
         scope = database.one(
-            "SELECT r.regionName, p.providerName, p.utilityType FROM Employee e "
+            "SELECT r.regionName, p.providerName, p.utilityType FROM EmployeeProfile e "
             "LEFT JOIN Region r ON r.regionId = e.regionId "
-            "LEFT JOIN Provider p ON p.providerId = e.providerId WHERE e.employeeId = %s",
-            (user["employeeId"],))
+            "LEFT JOIN Provider p ON p.providerId = e.providerId WHERE e.userId = %s",
+            (user["userId"],))
         user["scope"] = f"{scope[1]} ({scope[2]}) · {scope[0]}"
         self.queue = TaskQueueTab(self)
         self.reading = MeterReadingTab(self)
+        self.dispatch = DispatchUpdateTab(self)
         self.tabs.addTab(self.queue, "Task Queue")
         self.tabs.addTab(self.reading, "Meter Reading")
-        self.tabs.addTab(PlaceholderTab(8, "Request & Dispatch Update",
-                         ["sp_AssignTanker (checks capacity tier + availability, one transaction)",
-                          "trg_tanker_status_sync (Tanker Busy / Available)",
-                          "trg_complaint_status_log (Open → In Progress → Resolved audit)"]),
-                         "Request && Dispatch Update")
+        self.tabs.addTab(self.dispatch, "Request && Dispatch Update")
         self.queue.refresh()
 
 
@@ -117,23 +115,27 @@ class MeterReadingTab(QWidget):
         self.history = make_table()
         lay.addWidget(self.history)
 
+    def refresh(self):
+        if self.conn:
+            self.lookup()
+
     def lookup(self):
         key = self.search.text().strip()
         u = self.p.user
         try:
             row = self.p.db.one(
-                "SELECT sc.connectionId, CONCAT(c.firstName, ' ', c.lastName), pr.providerName, "
-                "       sc.consumerNo, sc.meterNo, p.address, "
+                "SELECT sc.connectionId, CONCAT(u.firstName, ' ', u.lastName), pr.providerName, "
+                "       sc.consumerNo, sc.meterNo, pa.fullAddress, "
                 "       (SELECT currentReading FROM MeterReading m WHERE m.connectionId = sc.connectionId "
                 "         ORDER BY readingMonth DESC LIMIT 1), "
                 "       (SELECT readingMonth FROM MeterReading m WHERE m.connectionId = sc.connectionId "
                 "         ORDER BY readingMonth DESC LIMIT 1) "
                 "FROM ServiceConnection sc "
                 "JOIN Provider pr ON pr.providerId = sc.providerId "
-                "JOIN Premise p   ON p.premiseId   = sc.premiseId "
-                "JOIN Citizen c   ON c.cnic        = p.cnic "
+                "JOIN vw_PremiseAddress pa ON pa.premiseId = sc.premiseId "
+                "JOIN Users u ON u.userId = pa.ownerUserId "
                 "WHERE (sc.consumerNo = %s OR sc.meterNo = %s) "
-                "  AND sc.providerId = %s AND p.regionId = %s AND sc.status = 'Active'",
+                "  AND sc.providerId = %s AND pa.regionId = %s AND sc.status = 'Active'",
                 (key, key, u["providerId"], u["regionId"]))
         except DBError as e:
             error(self, e)
@@ -158,21 +160,191 @@ class MeterReadingTab(QWidget):
 
     def load_history(self):
         _, rows = self.p.db.query(
-            "SELECT DATE_FORMAT(mr.readingMonth, '%%b %%Y'), mr.readingDate, mr.previousReading, "
-            "       mr.currentReading, mr.currentReading - mr.previousReading AS units, e.name "
-            "FROM MeterReading mr JOIN Employee e ON e.employeeId = mr.employeeId "
-            "WHERE mr.connectionId = %s ORDER BY mr.readingMonth DESC", (self.conn,))
+            "SELECT DATE_FORMAT(mru.readingMonth, '%%b %%Y'), mru.readingDate, mru.previousReading, "
+            "       mru.currentReading, mru.unitsConsumed, CONCAT(u.firstName, ' ', u.lastName) "
+            "FROM vw_MeterReadingUsage mru JOIN Users u ON u.userId = mru.recordedByUserId "
+            "WHERE mru.connectionId = %s ORDER BY mru.readingMonth DESC", (self.conn,))
         fill_table(self.history, ["Month", "Entered", "Previous", "Current", "Units", "Entered by"], rows)
 
     def save(self):
         d = self.month.date()
         try:
             self.p.db.execute(
-                "INSERT INTO MeterReading (readingMonth, readingDate, currentReading, connectionId, employeeId) "
+                "INSERT INTO MeterReading (readingMonth, readingDate, currentReading, connectionId, recordedByUserId) "
                 "VALUES (%s, CURDATE(), %s, %s, %s)",
                 (f"{d.year()}-{d.month():02d}-01", round(self.value.value(), 2),
-                 self.conn, self.p.user["employeeId"]))
+                 self.conn, self.p.user["userId"]))
             info(self, "Reading saved.")
             self.lookup()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+
+# ======================================================================
+# Screen 8 - Request & Dispatch Update (Tanker Dispatch + Complaints)
+# ======================================================================
+class DispatchUpdateTab(QWidget):
+    def __init__(self, portal):
+        super().__init__()
+        self.p = portal
+        lay = QVBoxLayout(self)
+        lay.addLayout(title("Request & Dispatch Update",
+                            f"{portal.user['scope']} · sp_AssignTanker, trg_tanker_status_sync, "
+                            "trg_complaint_status_log"))
+        split = QSplitter(Qt.Vertical)
+
+        # Top: Tanker dispatch & delivery
+        tbox = QGroupBox("Water Tanker Requests (Pending / Dispatched)")
+        tl = QVBoxLayout(tbox)
+        self.req_table = make_table()
+        self.req_table.itemSelectionChanged.connect(self._load_matching_tankers)
+        tl.addWidget(self.req_table)
+        trow = QHBoxLayout()
+        self.tanker_box = QComboBox()
+        disp_btn = QPushButton("Dispatch Tanker")
+        disp_btn.clicked.connect(self.dispatch_tanker)
+        deliv_btn = secondary(QPushButton("Mark Delivered"))
+        deliv_btn.clicked.connect(lambda: self._set_req_status("Delivered"))
+        canc_btn = secondary(QPushButton("Cancel Request"))
+        canc_btn.clicked.connect(lambda: self._set_req_status("Cancelled"))
+        trow.addWidget(QLabel("Available Tanker"))
+        trow.addWidget(self.tanker_box, 1)
+        trow.addWidget(disp_btn)
+        trow.addWidget(deliv_btn)
+        trow.addWidget(canc_btn)
+        tl.addLayout(trow)
+        split.addWidget(tbox)
+
+        # Bottom: Complaint resolution
+        cbox = QGroupBox("Complaints (Open / In Progress)")
+        cl = QVBoxLayout(cbox)
+        self.cmp_table = make_table()
+        self.cmp_table.itemSelectionChanged.connect(self._pick_complaint)
+        cl.addWidget(self.cmp_table)
+        crow = QHBoxLayout()
+        self.cmp_status = QComboBox()
+        self.cmp_status.addItems(["In Progress", "Resolved"])
+        self.cmp_notes = QLineEdit()
+        self.cmp_notes.setPlaceholderText("Resolution / progress notes...")
+        upd_btn = QPushButton("Update Complaint")
+        upd_btn.clicked.connect(self.update_complaint)
+        crow.addWidget(QLabel("Status"))
+        crow.addWidget(self.cmp_status)
+        crow.addWidget(self.cmp_notes, 1)
+        crow.addWidget(upd_btn)
+        cl.addLayout(crow)
+        split.addWidget(cbox)
+
+        lay.addWidget(split)
+
+    def refresh(self):
+        u = self.p.user
+        try:
+            _, reqs = self.p.db.query(
+                "SELECT tr.requestId, CONCAT(cu.firstName, ' ', cu.lastName), pa.fullAddress, "
+                "       r.capacityLiters, tr.urgency, tr.deliveryDate, COALESCE(tr.vehicleNo, '-'), tr.status "
+                "FROM TankerRequest tr "
+                "JOIN vw_PremiseAddress pa ON pa.premiseId   = tr.premiseId "
+                "JOIN Users cu             ON cu.userId      = pa.ownerUserId "
+                "JOIN TankerRate r         ON r.tankerRateId = tr.tankerRateId "
+                "WHERE pa.regionId = %s AND r.providerId = %s AND tr.status IN ('Pending','Dispatched') "
+                "ORDER BY tr.deliveryDate, tr.requestId", (u["regionId"], u["providerId"]))
+            _, cmps = self.p.db.query(
+                "SELECT c.ticketId, CONCAT(cu.firstName, ' ', cu.lastName), pa.area, "
+                "       c.category, c.description, c.status, COALESCE(c.resolutionNotes, '') "
+                "FROM Complaint c "
+                "JOIN ServiceConnection sc ON sc.connectionId = c.connectionId "
+                "JOIN vw_PremiseAddress pa ON pa.premiseId    = sc.premiseId "
+                "JOIN Users cu             ON cu.userId       = pa.ownerUserId "
+                "WHERE pa.regionId = %s AND sc.providerId = %s AND c.status <> 'Resolved' "
+                "ORDER BY c.filingDate", (u["regionId"], u["providerId"]))
+        except DBError as e:
+            error(self, e)
+            return
+        fill_table(self.req_table, ["Req #", "Customer", "Address", "Capacity (L)", "Urgency",
+                                    "Delivery Date", "Vehicle", "Status"], reqs)
+        fill_table(self.cmp_table, ["Ticket #", "Customer", "Area", "Category", "Description",
+                                    "Status", "Notes"], cmps)
+        self._load_matching_tankers()
+
+    def _load_matching_tankers(self):
+        self.tanker_box.clear()
+        row = selected_row(self.req_table)
+        cap = row[3] if row else None
+        try:
+            if cap is not None:
+                _, rows = self.p.db.query(
+                    "SELECT t.vehicleNo, CONCAT(t.vehicleNo, ' (', t.capacityLiters, ' L · ', "
+                    "       u.firstName, ' ', u.lastName, ')') "
+                    "FROM Tanker t JOIN Users u ON u.userId = t.driverUserId "
+                    "WHERE t.status = 'Available' AND t.capacityLiters = %s ORDER BY t.vehicleNo", (cap,))
+            else:
+                _, rows = self.p.db.query(
+                    "SELECT t.vehicleNo, CONCAT(t.vehicleNo, ' (', t.capacityLiters, ' L · ', "
+                    "       u.firstName, ' ', u.lastName, ')') "
+                    "FROM Tanker t JOIN Users u ON u.userId = t.driverUserId "
+                    "WHERE t.status = 'Available' ORDER BY t.vehicleNo")
+        except DBError as e:
+            error(self, e)
+            return
+        for vno, label in rows:
+            self.tanker_box.addItem(label, vno)
+
+    def dispatch_tanker(self):
+        row = selected_row(self.req_table)
+        if not row:
+            info(self, "Select a pending tanker request first.")
+            return
+        vno = self.tanker_box.currentData()
+        if not vno:
+            info(self, "No available tanker with a driver matches this capacity.")
+            return
+        try:
+            _, (msg,) = self.p.db.call("CALL sp_AssignTanker(%s, %s, @msg)", (row[0], vno), out_vars=("@msg",))
+            info(self, msg)
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def _set_req_status(self, new_status):
+        row = selected_row(self.req_table)
+        if not row:
+            info(self, "Select a tanker request first.")
+            return
+        if new_status == "Delivered" and row[7] != "Dispatched":
+            info(self, "Only Dispatched requests can be marked Delivered.")
+            return
+        try:
+            self.p.db.execute("UPDATE TankerRequest SET status = %s WHERE requestId = %s",
+                              (new_status, row[0]))
+            info(self, f"Request #{row[0]} marked {new_status}.")
+            self.refresh()
+            self.p.refresh_all(exclude=self)
+        except DBError as e:
+            error(self, e)
+
+    def _pick_complaint(self):
+        row = selected_row(self.cmp_table)
+        if row:
+            self.cmp_notes.setText(row[6] or "")
+            self.cmp_status.setCurrentText("Resolved" if row[5] == "In Progress" else "In Progress")
+
+    def update_complaint(self):
+        row = selected_row(self.cmp_table)
+        if not row:
+            info(self, "Select a complaint first.")
+            return
+        try:
+            self.p.db.execute(
+                "UPDATE Complaint SET status = %s, resolutionNotes = %s, assignedEmployeeId = %s "
+                "WHERE ticketId = %s",
+                (self.cmp_status.currentText(), self.cmp_notes.text().strip() or None,
+                 self.p.user["userId"], row[0]))
+            info(self, f"Complaint #{row[0]} updated.")
+            self.cmp_notes.clear()
+            self.refresh()
+            self.p.refresh_all(exclude=self)
         except DBError as e:
             error(self, e)

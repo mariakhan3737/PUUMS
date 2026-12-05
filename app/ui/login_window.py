@@ -5,12 +5,12 @@ from PyQt5.QtWidgets import (QComboBox, QFormLayout, QGroupBox, QHBoxLayout, QLa
                              QLineEdit, QMainWindow, QPushButton, QStackedWidget,
                              QVBoxLayout, QWidget)
 
-from app.db import DBError
+from app.db import DBError, hash_password, verify_password
 from app.ui.ui_common import error, info, secondary
 
 
 class LoginWindow(QMainWindow):
-    logged_in = pyqtSignal(dict)        # {accountId, username, role, ...}
+    logged_in = pyqtSignal(dict)        # {userId, username, role, ...}
 
     def __init__(self, database):
         super().__init__()
@@ -55,7 +55,7 @@ class LoginWindow(QMainWindow):
         reg.clicked.connect(lambda: self.stack.setCurrentIndex(1))
         lay.addWidget(login)
         lay.addWidget(reg)
-        hint = QLabel("No role dropdown: the portal is chosen from UserAccount.role")
+        hint = QLabel("No role dropdown: the portal is chosen from Users.role")
         hint.setObjectName("muted")
         hint.setAlignment(Qt.AlignCenter)
         lay.addWidget(hint)
@@ -63,29 +63,30 @@ class LoginWindow(QMainWindow):
         return page
 
     def do_login(self):
+        key = self.username.text().strip()
         try:
             row = self.db.one(
-                "SELECT accountId, username, role FROM UserAccount "
-                "WHERE username = %s AND passwordHash = SHA2(%s, 256)",
-                (self.username.text().strip(), self.password.text()))
-            if not row:
+                "SELECT u.userId, u.cnic, u.email, u.firstName, u.lastName, u.passwordHash, u.role, "
+                "       ep.jobTitle, ep.providerId, ep.regionId "
+                "FROM Users u "
+                "LEFT JOIN EmployeeProfile ep ON ep.userId = u.userId "
+                "WHERE u.cnic = %s OR u.email = %s",
+                (key, key))
+            if not row or not verify_password(self.password.text(), row[5]):
                 error(self, "Invalid CNIC/email or password.")
                 return
-            account_id, username, role = row
-            self.db.execute("UPDATE UserAccount SET lastLogin = NOW() WHERE accountId = %s",
-                            (account_id,))
-            user = {"accountId": account_id, "username": username, "role": role}
-            if role == "Citizen":
-                cnic, first, last = self.db.one(
-                    "SELECT cnic, firstName, lastName FROM Citizen WHERE accountId = %s",
-                    (account_id,))
-                user.update(cnic=cnic, name=f"{first} {last}")
-            else:
-                emp = self.db.one(
-                    "SELECT employeeId, name, role, providerId, regionId FROM Employee "
-                    "WHERE accountId = %s", (account_id,))
-                user.update(employeeId=emp[0], name=emp[1], jobRole=emp[2],
-                            providerId=emp[3], regionId=emp[4])
+            user_id, cnic, email, first, last, _, role, job_title, prov_id, reg_id = row
+            self.db.execute("UPDATE Users SET lastLogin = NOW() WHERE userId = %s", (user_id,))
+            user = {
+                "userId": user_id,
+                "username": cnic or email,
+                "cnic": cnic,
+                "name": f"{first} {last}",
+                "role": role,
+                "jobRole": job_title,
+                "providerId": prov_id,
+                "regionId": reg_id,
+            }
             self.password.clear()
             self.logged_in.emit(user)
         except DBError as e:
@@ -157,7 +158,7 @@ class LoginWindow(QMainWindow):
         try:
             self.db.call("CALL sp_RegisterCitizen(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                          (v["cnic"], v["first"], v["last"], v["phone"], v["email"] or None,
-                          v["pw"], v["house"], v["street"], v["area"],
+                          hash_password(v["pw"]), v["house"], v["street"], v["area"],
                           self.region.currentData(), self.ptype.currentText()))
             info(self, "Account created. You can now log in with your CNIC.")
             self.username.setText(v["cnic"])

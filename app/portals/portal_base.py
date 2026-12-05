@@ -51,6 +51,13 @@ class PortalWindow(QMainWindow):
         if hasattr(w, "refresh"):
             w.refresh()
 
+    def refresh_all(self, exclude=None):
+        """Reflect updates from one screen across all sibling tabs."""
+        for i in range(self.tabs.count()):
+            w = self.tabs.widget(i)
+            if w is not exclude and hasattr(w, "refresh"):
+                w.refresh()
+
     def _logout(self):
         self.logout.emit()
         self.close()
