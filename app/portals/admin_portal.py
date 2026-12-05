@@ -84,10 +84,10 @@ class AnalyticsTab(QWidget):
         db = self.p.db
         try:
             b, c = db.one("SELECT COALESCE(SUM(amountBilled),0), COALESCE(SUM(amountCollected),0) "
-                          "FROM vw_CollectionEfficiency WHERE billingMonth = %s", (m,))
+                          "FROM vw_CollectionEfficiency WHERE billingMonth = ?", (m,))
             out = db.one("SELECT COALESCE(SUM(amountOutstanding),0) FROM vw_OutstandingDebt")[0]
             _, heat = db.query("SELECT regionName, electricityUnits, gasUnits, waterUnits "
-                               "FROM vw_RegionalConsumption WHERE readingMonth = %s "
+                               "FROM vw_RegionalConsumption WHERE readingMonth = ? "
                                "ORDER BY regionName", (m,))
             _, debt = db.query("SELECT providerName, regionName, unpaidBills, amountOutstanding, "
                                "oldestDueDate FROM vw_OutstandingDebt ORDER BY amountOutstanding DESC")
@@ -201,7 +201,7 @@ class TariffTab(QWidget):
                 "       s.maxUnits, s.ratePerUnit, t.fixedCharges, t.fpaRate, t.gstPercent, t.effectiveDate "
                 "FROM Tariff t JOIN TariffSlab s ON s.tariffId = t.tariffId "
                 "JOIN Provider pr ON pr.providerId = t.providerId "
-                "WHERE (%s IS NULL OR t.providerId = %s) "
+                "WHERE (? IS NULL OR t.providerId = ?) "
                 "ORDER BY pr.providerName, t.consumerCategory, t.effectiveDate DESC, s.slabNumber",
                 (pid, pid))
         except DBError as e:
@@ -216,9 +216,9 @@ class TariffTab(QWidget):
             return
         tid = row[0]
         h = self.p.db.one("SELECT providerId, consumerCategory, effectiveDate, fixedCharges, fpaRate, "
-                          "gstPercent FROM Tariff WHERE tariffId = %s", (tid,))
+                          "gstPercent FROM Tariff WHERE tariffId = ?", (tid,))
         _, slabs = self.p.db.query("SELECT minUnits, maxUnits, ratePerUnit FROM TariffSlab "
-                                   "WHERE tariffId = %s ORDER BY slabNumber", (tid,))
+                                   "WHERE tariffId = ? ORDER BY slabNumber", (tid,))
         self.current_tariff = tid
         self.provider.setCurrentIndex(self.provider.findData(h[0]))
         self.category.setCurrentText(h[1])
@@ -254,12 +254,16 @@ class TariffTab(QWidget):
     def add(self):
         try:
             slabs = self._slab_values()
-            stmts = [("INSERT INTO Tariff (consumerCategory, fixedCharges, fpaRate, gstPercent, "
-                      "effectiveDate, providerId) VALUES (%s, %s, %s, %s, %s, %s)", self._header())]
+            parts = ["DECLARE @tid INT; "
+                     "INSERT INTO Tariff (consumerCategory, fixedCharges, fpaRate, gstPercent, "
+                     "effectiveDate, providerId) VALUES (?, ?, ?, ?, ?, ?); "
+                     "SET @tid = SCOPE_IDENTITY();"]
+            params = list(self._header())
             for i, (mn, mx, rate) in enumerate(slabs, 1):
-                stmts.append(("INSERT INTO TariffSlab (tariffId, slabNumber, minUnits, maxUnits, ratePerUnit) "
-                              "VALUES (LAST_INSERT_ID(), %s, %s, %s, %s)", (i, mn, mx, rate)))
-            self.p.db.transaction(stmts)
+                parts.append("INSERT INTO TariffSlab (tariffId, slabNumber, minUnits, maxUnits, ratePerUnit) "
+                             "VALUES (@tid, ?, ?, ?, ?);")
+                params.extend([i, mn, mx, rate])
+            self.p.db.transaction([(" ".join(parts), tuple(params))])
             info(self, "Tariff added.")
             self.load_list()
             self.p.refresh_all(exclude=self)
@@ -273,12 +277,12 @@ class TariffTab(QWidget):
         try:
             slabs = self._slab_values()
             tid = self.current_tariff
-            stmts = [("UPDATE Tariff SET consumerCategory=%s, fixedCharges=%s, fpaRate=%s, gstPercent=%s, "
-                      "effectiveDate=%s, providerId=%s WHERE tariffId=%s", self._header() + (tid,)),
-                     ("DELETE FROM TariffSlab WHERE tariffId = %s", (tid,))]
+            stmts = [("UPDATE Tariff SET consumerCategory=?, fixedCharges=?, fpaRate=?, gstPercent=?, "
+                      "effectiveDate=?, providerId=? WHERE tariffId=?", self._header() + (tid,)),
+                     ("DELETE FROM TariffSlab WHERE tariffId = ?", (tid,))]
             for i, (mn, mx, rate) in enumerate(slabs, 1):
                 stmts.append(("INSERT INTO TariffSlab (tariffId, slabNumber, minUnits, maxUnits, ratePerUnit) "
-                              "VALUES (%s, %s, %s, %s, %s)", (tid, i, mn, mx, rate)))
+                              "VALUES (?, ?, ?, ?, ?)", (tid, i, mn, mx, rate)))
             self.p.db.transaction(stmts)
             info(self, "Tariff updated.")
             self.load_list()
@@ -291,7 +295,7 @@ class TariffTab(QWidget):
             info(self, "Select a tariff row first.")
             return
         try:
-            self.p.db.execute("DELETE FROM Tariff WHERE tariffId = %s", (self.current_tariff,))
+            self.p.db.execute("DELETE FROM Tariff WHERE tariffId = ?", (self.current_tariff,))
             self.clear()
             self.load_list()
             self.p.refresh_all(exclude=self)
@@ -407,18 +411,18 @@ class ProviderRegionTab(QWidget):
 
     def add_provider(self):
         self._run("INSERT INTO Provider (providerName, utilityType, contactPhone, department) "
-                  "VALUES (%s, %s, %s, %s)", self._pvals())
+                  "VALUES (?, ?, ?, ?)", self._pvals())
 
     def update_provider(self):
         row = selected_row(self.ptable)
         if row:
-            self._run("UPDATE Provider SET providerName=%s, utilityType=%s, contactPhone=%s, "
-                      "department=%s WHERE providerId=%s", self._pvals() + (row[0],))
+            self._run("UPDATE Provider SET providerName=?, utilityType=?, contactPhone=?, "
+                      "department=? WHERE providerId=?", self._pvals() + (row[0],))
 
     def delete_provider(self):
         row = selected_row(self.ptable)
-        if row:   # FK from ServiceConnection/Tariff/Employee blocks deleting a provider in use
-            self._run("DELETE FROM Provider WHERE providerId = %s", (row[0],))
+        if row:
+            self._run("DELETE FROM Provider WHERE providerId = ?", (row[0],))
 
     def _rvals(self):
         return (self.r_name.text().strip(), self.r_city.text().strip(), self.r_prov.text().strip())
@@ -426,11 +430,13 @@ class ProviderRegionTab(QWidget):
     def add_region(self):
         name, city, prov = self._rvals()
         try:
-            self.p.db.transaction([
-                ("INSERT INTO City (cityName, province) VALUES (%s, %s) "
-                 "ON DUPLICATE KEY UPDATE cityId = LAST_INSERT_ID(cityId)", (city, prov)),
-                ("INSERT INTO Region (regionName, cityId) VALUES (%s, LAST_INSERT_ID())", (name,)),
-            ])
+            self.p.db.transaction([(
+                "IF NOT EXISTS (SELECT 1 FROM City WHERE cityName = ? AND province = ?) "
+                "INSERT INTO City (cityName, province) VALUES (?, ?); "
+                "DECLARE @cid INT = (SELECT cityId FROM City WHERE cityName = ? AND province = ?); "
+                "INSERT INTO Region (regionName, cityId) VALUES (?, @cid);",
+                (city, prov, city, prov, city, prov, name),
+            )])
             self.refresh()
             self.p.refresh_all(exclude=self)
         except DBError as e:
@@ -442,11 +448,13 @@ class ProviderRegionTab(QWidget):
             return
         name, city, prov = self._rvals()
         try:
-            self.p.db.transaction([
-                ("INSERT INTO City (cityName, province) VALUES (%s, %s) "
-                 "ON DUPLICATE KEY UPDATE cityId = LAST_INSERT_ID(cityId)", (city, prov)),
-                ("UPDATE Region SET regionName=%s, cityId=LAST_INSERT_ID() WHERE regionId=%s", (name, row[0])),
-            ])
+            self.p.db.transaction([(
+                "IF NOT EXISTS (SELECT 1 FROM City WHERE cityName = ? AND province = ?) "
+                "INSERT INTO City (cityName, province) VALUES (?, ?); "
+                "DECLARE @cid INT = (SELECT cityId FROM City WHERE cityName = ? AND province = ?); "
+                "UPDATE Region SET regionName = ?, cityId = @cid WHERE regionId = ?;",
+                (city, prov, city, prov, city, prov, name, row[0]),
+            )])
             self.refresh()
             self.p.refresh_all(exclude=self)
         except DBError as e:
@@ -455,7 +463,7 @@ class ProviderRegionTab(QWidget):
     def delete_region(self):
         row = selected_row(self.rtable)
         if row:
-            self._run("DELETE FROM Region WHERE regionId = %s", (row[0],))
+            self._run("DELETE FROM Region WHERE regionId = ?", (row[0],))
 
 
 # ======================================================================
@@ -467,7 +475,7 @@ class BillingTab(QWidget):
         self.p = portal
         lay = QVBoxLayout(self)
         lay.addLayout(title("Execute Monthly Billing Cycle",
-                            "CALL sp_GenerateMonthlyBills → sp_CalculateCascadingTariff per connection"))
+                            "EXEC sp_GenerateMonthlyBills → sp_CalculateCascadingTariff per connection"))
         f = QHBoxLayout()
         self.month = month_picker(QDate(2026, 10, 1))
         self.provider = QComboBox()
@@ -501,7 +509,7 @@ class BillingTab(QWidget):
 
     def load_history(self):
         _, rows = self.p.db.query(
-            "SELECT DATE_FORMAT(br.billingMonth, '%b %Y'), COALESCE(pr.providerName, 'All'), "
+            "SELECT FORMAT(br.billingMonth, 'MMM yyyy'), COALESCE(pr.providerName, 'All'), "
             "       br.billsGenerated, br.billsSkipped, br.billsFailed, u.email, br.runAt "
             "FROM BillingRun br JOIN Users u ON u.userId = br.runByUserId "
             "LEFT JOIN Provider pr ON pr.providerId = br.providerId "
@@ -513,9 +521,11 @@ class BillingTab(QWidget):
         self.progress.setValue(10)
         try:
             rows, (g, s, f) = self.p.db.call(
-                "CALL sp_GenerateMonthlyBills(%s, %s, %s, @g, @s, @f)",
+                "DECLARE @g INT, @s INT, @f INT; "
+                "EXEC sp_GenerateMonthlyBills ?, ?, ?, @g OUTPUT, @s OUTPUT, @f OUTPUT; "
+                "SELECT @g, @s, @f;",
                 (first_of(self.month.date()), self.provider.currentData(), self.p.user["userId"]),
-                out_vars=("@g", "@s", "@f"))
+                has_out=True)
         except DBError as e:
             self.progress.setValue(0)
             error(self, e)
@@ -651,7 +661,7 @@ class FleetStaffTab(QWidget):
         try:
             self.p.db.execute(
                 "INSERT INTO Tanker (vehicleNo, capacityLiters, status, lastMaintenanceDate, driverUserId) "
-                "VALUES (%s, %s, %s, %s, %s)",
+                "VALUES (?, ?, ?, ?, ?)",
                 (self.v_no.text().strip(), int(self.v_cap.currentText()), self.v_status.currentText(),
                  self._maint_date(), self.v_driver.currentData()))
             self.refresh()
@@ -665,8 +675,8 @@ class FleetStaffTab(QWidget):
             return
         try:
             self.p.db.execute(
-                "UPDATE Tanker SET capacityLiters=%s, status=%s, lastMaintenanceDate=%s, driverUserId=%s "
-                "WHERE vehicleNo=%s",
+                "UPDATE Tanker SET capacityLiters=?, status=?, lastMaintenanceDate=?, driverUserId=? "
+                "WHERE vehicleNo=?",
                 (int(self.v_cap.currentText()), self.v_status.currentText(),
                  self._maint_date(), self.v_driver.currentData(), row[0]))
             self.refresh()
@@ -679,7 +689,7 @@ class FleetStaffTab(QWidget):
         if not row:
             return
         try:
-            self.p.db.execute("DELETE FROM Tanker WHERE vehicleNo = %s", (row[0],))
+            self.p.db.execute("DELETE FROM Tanker WHERE vehicleNo = ?", (row[0],))
             self.refresh()
             self.p.refresh_all(exclude=self)
         except DBError as e:
@@ -695,11 +705,13 @@ class FleetStaffTab(QWidget):
         pw_hash = hash_password(pw) if pw else None
         try:
             self.p.db.call(
-                "CALL sp_ProvisionEmployee(%s, %s, %s, %s, %s, %s, %s, %s, %s, @uid)",
+                "DECLARE @uid INT; "
+                "EXEC sp_ProvisionEmployee ?, ?, ?, ?, ?, ?, ?, ?, ?, @uid OUTPUT; "
+                "SELECT @uid;",
                 (first, last, self.s_phone.text().strip() or None, email,
                  self.s_job.currentText(), self.s_prov.currentData(), self.s_reg.currentData(),
                  pw_hash, self.s_role.currentText()),
-                out_vars=("@uid",))
+                has_out=True)
             for w in (self.s_first, self.s_last, self.s_phone, self.s_email, self.s_pw):
                 w.clear()
             info(self, "Staff member provisioned.")
@@ -787,7 +799,7 @@ class TankerRatesTab(QWidget):
         try:
             self.p.db.execute(
                 "INSERT INTO TankerRate (providerId, capacityLiters, baseFlatRate, urgencySurcharge, effectiveDate) "
-                "VALUES (%s, %s, %s, %s, %s)", self._vals())
+                "VALUES (?, ?, ?, ?, ?)", self._vals())
             self.refresh()
             self.p.refresh_all(exclude=self)
         except DBError as e:
@@ -799,8 +811,8 @@ class TankerRatesTab(QWidget):
             return
         try:
             self.p.db.execute(
-                "UPDATE TankerRate SET providerId=%s, capacityLiters=%s, baseFlatRate=%s, "
-                "urgencySurcharge=%s, effectiveDate=%s WHERE tankerRateId=%s",
+                "UPDATE TankerRate SET providerId=?, capacityLiters=?, baseFlatRate=?, "
+                "urgencySurcharge=?, effectiveDate=? WHERE tankerRateId=?",
                 self._vals() + (row[0],))
             self.refresh()
             self.p.refresh_all(exclude=self)
@@ -812,7 +824,7 @@ class TankerRatesTab(QWidget):
         if not row:
             return
         try:
-            self.p.db.execute("DELETE FROM TankerRate WHERE tankerRateId = %s", (row[0],))
+            self.p.db.execute("DELETE FROM TankerRate WHERE tankerRateId = ?", (row[0],))
             self.refresh()
             self.p.refresh_all(exclude=self)
         except DBError as e:

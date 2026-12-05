@@ -65,7 +65,7 @@ class PortalWindow(QMainWindow):
     def _edit_profile(self):
         uid = self.user["userId"]
         try:
-            row = self.db.one("SELECT phone, email FROM Users WHERE userId = %s", (uid,))
+            row = self.db.one("SELECT phone, email FROM Users WHERE userId = ?", (uid,))
         except DBError as e:
             error(self, e)
             return
@@ -88,12 +88,12 @@ class PortalWindow(QMainWindow):
         try:
             if pw.text():
                 self.db.execute(
-                    "UPDATE Users SET phone=%s, email=%s, passwordHash=%s WHERE userId=%s",
+                    "UPDATE Users SET phone=?, email=?, passwordHash=? WHERE userId=?",
                     (phone.text().strip() or None, email.text().strip() or None,
                      hash_password(pw.text()), uid))
             else:
                 self.db.execute(
-                    "UPDATE Users SET phone=%s, email=%s WHERE userId=%s",
+                    "UPDATE Users SET phone=?, email=? WHERE userId=?",
                     (phone.text().strip() or None, email.text().strip() or None, uid))
             info(self, "Profile updated.")
             self.refresh_all()

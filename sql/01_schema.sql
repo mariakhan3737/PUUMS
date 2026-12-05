@@ -1,24 +1,36 @@
 -- =====================================================================
 -- PUUMS - Pakistan Unified Utility Management System
 -- 01_schema.sql : Strictly 3NF, cycle-free relational schema (21 tables)
--- Target: MySQL 8.0+ (also runs on MariaDB 10.6+)
+-- Target: Microsoft SQL Server 2017+ / SSMS (T-SQL)
 -- =====================================================================
-DROP DATABASE IF EXISTS puums;
-CREATE DATABASE puums CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+USE master;
+GO
+
+IF DB_ID('puums') IS NOT NULL
+BEGIN
+    ALTER DATABASE puums SET SINGLE_USER WITH ROLLBACK IMMEDIATE;
+    DROP DATABASE puums;
+END
+GO
+
+CREATE DATABASE puums;
+GO
+
 USE puums;
+GO
 
 -- ---------------------------------------------------------------------
 -- Geography & utility providers (City -> Region eliminates city -> province)
 -- ---------------------------------------------------------------------
 CREATE TABLE City (
-    cityId    INT AUTO_INCREMENT PRIMARY KEY,
+    cityId    INT IDENTITY(1,1) PRIMARY KEY,
     cityName  VARCHAR(40) NOT NULL,
     province  VARCHAR(40) NOT NULL,
     CONSTRAINT uq_city_province UNIQUE (cityName, province)
 );
 
 CREATE TABLE Region (
-    regionId    INT AUTO_INCREMENT PRIMARY KEY,
+    regionId    INT IDENTITY(1,1) PRIMARY KEY,
     regionName  VARCHAR(60) NOT NULL,
     cityId      INT         NOT NULL,
     CONSTRAINT fk_region_city FOREIGN KEY (cityId) REFERENCES City(cityId),
@@ -26,11 +38,11 @@ CREATE TABLE Region (
 );
 
 CREATE TABLE Provider (
-    providerId    INT AUTO_INCREMENT PRIMARY KEY,
+    providerId    INT IDENTITY(1,1) PRIMARY KEY,
     providerName  VARCHAR(60) NOT NULL UNIQUE,
     utilityType   VARCHAR(30) NOT NULL,
-    contactPhone  VARCHAR(15),
-    department    VARCHAR(60),
+    contactPhone  VARCHAR(15) NULL,
+    department    VARCHAR(60) NULL,
     CONSTRAINT chk_utility CHECK (utilityType IN ('Electricity','Gas','Piped Water'))
 );
 
@@ -38,20 +50,22 @@ CREATE TABLE Provider (
 -- Unified identity (supertype Users + thin subtype EmployeeProfile)
 -- ---------------------------------------------------------------------
 CREATE TABLE Users (
-    userId        INT AUTO_INCREMENT PRIMARY KEY,
-    cnic          CHAR(15)     NULL UNIQUE,          -- required for Citizens
+    userId        INT IDENTITY(1,1) PRIMARY KEY,
+    cnic          CHAR(15)     NULL,                 -- required for Citizens
     firstName     VARCHAR(50)  NOT NULL,
     lastName      VARCHAR(50)  NOT NULL,
-    phone         VARCHAR(15),
-    email         VARCHAR(100) NULL UNIQUE,
+    phone         VARCHAR(15)  NULL,
+    email         VARCHAR(100) NULL,
     passwordHash  VARCHAR(255) NULL,                 -- PBKDF2-SHA256; NULL for no-login drivers
     role          VARCHAR(30)  NOT NULL,
-    createdAt     DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    lastLogin     DATETIME     NULL,
-    CONSTRAINT chk_user_role CHECK (role IN ('Citizen','Employee','Admin','Super-Admin')),
-    CONSTRAINT chk_user_cnic CHECK (cnic IS NULL OR cnic REGEXP '^[0-9]{5}-[0-9]{7}-[0-9]$'),
+    createdAt     DATETIME2    NOT NULL DEFAULT GETDATE(),
+    lastLogin     DATETIME2    NULL,
+    CONSTRAINT chk_user_role    CHECK (role IN ('Citizen','Employee','Admin','Super-Admin')),
+    CONSTRAINT chk_user_cnic    CHECK (cnic IS NULL OR cnic LIKE '[0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9]'),
     CONSTRAINT chk_citizen_cnic CHECK (role <> 'Citizen' OR cnic IS NOT NULL)
 );
+CREATE UNIQUE INDEX uq_users_cnic  ON Users(cnic)  WHERE cnic IS NOT NULL;
+CREATE UNIQUE INDEX uq_users_email ON Users(email) WHERE email IS NOT NULL;
 
 CREATE TABLE EmployeeProfile (
     userId      INT         PRIMARY KEY,
@@ -67,7 +81,7 @@ CREATE TABLE EmployeeProfile (
 -- Premises and service connections (Module 1)
 -- ---------------------------------------------------------------------
 CREATE TABLE Premise (
-    premiseId    INT AUTO_INCREMENT PRIMARY KEY,
+    premiseId    INT IDENTITY(1,1) PRIMARY KEY,
     houseNo      VARCHAR(20) NOT NULL,
     street       VARCHAR(60) NOT NULL,
     area         VARCHAR(60) NOT NULL,               -- neighborhood/block within region
@@ -80,7 +94,7 @@ CREATE TABLE Premise (
 );
 
 CREATE TABLE ServiceConnection (
-    connectionId    INT AUTO_INCREMENT PRIMARY KEY,
+    connectionId    INT IDENTITY(1,1) PRIMARY KEY,
     consumerNo      VARCHAR(20) NOT NULL UNIQUE,
     meterNo         VARCHAR(20) NOT NULL UNIQUE,
     connectionDate  DATE        NOT NULL,
@@ -97,7 +111,7 @@ CREATE TABLE ServiceConnection (
 -- Tariffs (Module 3 / Setup Screen 1)
 -- ---------------------------------------------------------------------
 CREATE TABLE Tariff (
-    tariffId          INT AUTO_INCREMENT PRIMARY KEY,
+    tariffId          INT IDENTITY(1,1) PRIMARY KEY,
     consumerCategory  VARCHAR(30)   NOT NULL,
     fixedCharges      DECIMAL(10,2) NOT NULL DEFAULT 0,
     fpaRate           DECIMAL(8,2)  NOT NULL DEFAULT 0,
@@ -125,7 +139,7 @@ CREATE TABLE TariffSlab (
 -- Consumption (Module 2): previousReading derived in vw_MeterReadingUsage
 -- ---------------------------------------------------------------------
 CREATE TABLE MeterReading (
-    readingId         INT AUTO_INCREMENT PRIMARY KEY,
+    readingId         INT IDENTITY(1,1) PRIMARY KEY,
     readingMonth      DATE          NOT NULL,        -- always 1st of month
     readingDate       DATE          NOT NULL,
     currentReading    DECIMAL(12,2) NOT NULL,
@@ -141,7 +155,7 @@ CREATE TABLE MeterReading (
 -- Billing (Module 3): totals & payment status derived in vw_BillBalance
 -- ---------------------------------------------------------------------
 CREATE TABLE Bill (
-    billId        INT AUTO_INCREMENT PRIMARY KEY,
+    billId        INT IDENTITY(1,1) PRIMARY KEY,
     billingMonth  DATE NOT NULL,
     issueDate     DATE NOT NULL,
     dueDate       DATE NOT NULL,
@@ -167,18 +181,18 @@ CREATE TABLE BillLineItem (
 -- Payments (Module 5): settled payments + separate failed-attempt log
 -- ---------------------------------------------------------------------
 CREATE TABLE Payment (
-    paymentId      INT AUTO_INCREMENT PRIMARY KEY,
-    paymentDate    DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    paymentId      INT IDENTITY(1,1) PRIMARY KEY,
+    paymentDate    DATETIME2   NOT NULL DEFAULT GETDATE(),
     paymentMethod  VARCHAR(30) NOT NULL,
     CONSTRAINT chk_method CHECK (paymentMethod IN ('Card','Bank Transfer','JazzCash','EasyPaisa','Cash'))
 );
 
 CREATE TABLE PaymentAllocation (
-    allocationId     INT AUTO_INCREMENT PRIMARY KEY,
+    allocationId     INT IDENTITY(1,1) PRIMARY KEY,
     paymentId        INT           NOT NULL,
     billId           INT           NOT NULL,
     allocatedAmount  DECIMAL(12,2) NOT NULL,
-    allocationDate   DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    allocationDate   DATETIME2     NOT NULL DEFAULT GETDATE(),
     CONSTRAINT fk_alloc_payment FOREIGN KEY (paymentId) REFERENCES Payment(paymentId),
     CONSTRAINT fk_alloc_bill    FOREIGN KEY (billId)    REFERENCES Bill(billId),
     CONSTRAINT uq_alloc UNIQUE (paymentId, billId),
@@ -186,12 +200,12 @@ CREATE TABLE PaymentAllocation (
 );
 
 CREATE TABLE PaymentAttemptLog (
-    attemptId        INT AUTO_INCREMENT PRIMARY KEY,
+    attemptId        INT IDENTITY(1,1) PRIMARY KEY,
     userId           INT           NOT NULL,
     attemptedAmount  DECIMAL(12,2) NOT NULL,
     paymentMethod    VARCHAR(30)   NOT NULL,
     errorReason      VARCHAR(255)  NOT NULL,
-    attemptedAt      DATETIME      NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    attemptedAt      DATETIME2     NOT NULL DEFAULT GETDATE(),
     CONSTRAINT fk_attempt_user FOREIGN KEY (userId) REFERENCES Users(userId),
     CONSTRAINT chk_attempt_method CHECK (paymentMethod IN ('Card','Bank Transfer','JazzCash','EasyPaisa','Cash'))
 );
@@ -200,7 +214,7 @@ CREATE TABLE PaymentAttemptLog (
 -- Tankers (Module 4): versioned TankerRate, cycle-free Tanker & Request
 -- ---------------------------------------------------------------------
 CREATE TABLE TankerRate (
-    tankerRateId      INT AUTO_INCREMENT PRIMARY KEY,
+    tankerRateId      INT IDENTITY(1,1) PRIMARY KEY,
     providerId        INT           NOT NULL,
     capacityLiters    INT           NOT NULL,
     baseFlatRate      DECIMAL(10,2) NOT NULL,
@@ -215,7 +229,7 @@ CREATE TABLE Tanker (
     vehicleNo            VARCHAR(15) PRIMARY KEY,
     capacityLiters       INT         NOT NULL,
     status               VARCHAR(30) NOT NULL DEFAULT 'Available',
-    lastMaintenanceDate  DATE,
+    lastMaintenanceDate  DATE        NULL,
     driverUserId         INT         NULL,
     CONSTRAINT fk_tanker_driver FOREIGN KEY (driverUserId) REFERENCES EmployeeProfile(userId),
     CONSTRAINT chk_tanker_cap    CHECK (capacityLiters > 0),
@@ -223,11 +237,11 @@ CREATE TABLE Tanker (
 );
 
 CREATE TABLE TankerRequest (
-    requestId     INT AUTO_INCREMENT PRIMARY KEY,
+    requestId     INT IDENTITY(1,1) PRIMARY KEY,
     deliveryDate  DATE        NOT NULL,
     urgency       VARCHAR(30) NOT NULL DEFAULT 'Standard',
     status        VARCHAR(30) NOT NULL DEFAULT 'Pending',
-    isBilled      BOOLEAN     NOT NULL DEFAULT FALSE,
+    isBilled      BIT         NOT NULL DEFAULT 0,
     premiseId     INT         NOT NULL,
     tankerRateId  INT         NOT NULL,
     vehicleNo     VARCHAR(15) NULL,
@@ -242,14 +256,14 @@ CREATE TABLE TankerRequest (
 -- Complaints (Module 4): linked to ServiceConnection -> zero triangle
 -- ---------------------------------------------------------------------
 CREATE TABLE Complaint (
-    ticketId            INT AUTO_INCREMENT PRIMARY KEY,
-    category            VARCHAR(30) NOT NULL,
-    filingDate          DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    description         TEXT,
-    status              VARCHAR(30) NOT NULL DEFAULT 'Open',
-    resolutionNotes     TEXT,
-    connectionId        INT         NOT NULL,
-    assignedEmployeeId  INT         NULL,
+    ticketId            INT IDENTITY(1,1) PRIMARY KEY,
+    category            VARCHAR(30)   NOT NULL,
+    filingDate          DATETIME2     NOT NULL DEFAULT GETDATE(),
+    description         NVARCHAR(MAX) NULL,
+    status              VARCHAR(30)   NOT NULL DEFAULT 'Open',
+    resolutionNotes     NVARCHAR(MAX) NULL,
+    connectionId        INT           NOT NULL,
+    assignedEmployeeId  INT           NULL,
     CONSTRAINT fk_cmp_conn     FOREIGN KEY (connectionId)       REFERENCES ServiceConnection(connectionId),
     CONSTRAINT fk_cmp_employee FOREIGN KEY (assignedEmployeeId) REFERENCES EmployeeProfile(userId),
     CONSTRAINT chk_cmp_cat     CHECK (category IN ('Outage','Billing Error','Meter Fault','Leakage')),
@@ -257,11 +271,11 @@ CREATE TABLE Complaint (
 );
 
 CREATE TABLE ComplaintStatusLog (
-    logId      INT AUTO_INCREMENT PRIMARY KEY,
+    logId      INT IDENTITY(1,1) PRIMARY KEY,
     ticketId   INT         NOT NULL,
-    oldStatus  VARCHAR(30),
+    oldStatus  VARCHAR(30) NULL,
     newStatus  VARCHAR(30) NOT NULL,
-    changedAt  DATETIME    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    changedAt  DATETIME2   NOT NULL DEFAULT GETDATE(),
     CONSTRAINT fk_log_ticket FOREIGN KEY (ticketId) REFERENCES Complaint(ticketId)
 );
 
@@ -269,14 +283,14 @@ CREATE TABLE ComplaintStatusLog (
 -- Billing run audit log (Screen 18)
 -- ---------------------------------------------------------------------
 CREATE TABLE BillingRun (
-    runId           INT AUTO_INCREMENT PRIMARY KEY,
-    billingMonth    DATE     NOT NULL,
-    providerId      INT      NULL,                   -- NULL = all providers
-    billsGenerated  INT      NOT NULL DEFAULT 0,
-    billsSkipped    INT      NOT NULL DEFAULT 0,
-    billsFailed     INT      NOT NULL DEFAULT 0,
-    runByUserId     INT      NOT NULL,
-    runAt           DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    runId           INT IDENTITY(1,1) PRIMARY KEY,
+    billingMonth    DATE      NOT NULL,
+    providerId      INT       NULL,                  -- NULL = all providers
+    billsGenerated  INT       NOT NULL DEFAULT 0,
+    billsSkipped    INT       NOT NULL DEFAULT 0,
+    billsFailed     INT       NOT NULL DEFAULT 0,
+    runByUserId     INT       NOT NULL,
+    runAt           DATETIME2 NOT NULL DEFAULT GETDATE(),
     CONSTRAINT fk_run_provider FOREIGN KEY (providerId)  REFERENCES Provider(providerId),
     CONSTRAINT fk_run_user     FOREIGN KEY (runByUserId) REFERENCES Users(userId)
 );
@@ -286,3 +300,4 @@ CREATE INDEX idx_premise_owner  ON Premise(ownerUserId);
 CREATE INDEX idx_bill_due       ON Bill(dueDate);
 CREATE INDEX idx_attempt_user   ON PaymentAttemptLog(userId, attemptedAt);
 CREATE INDEX idx_tariff_lookup  ON Tariff(providerId, consumerCategory, effectiveDate);
+GO

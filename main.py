@@ -26,7 +26,7 @@ class App:
         try:
             self.db = Database()
         except Exception as e:  # noqa: BLE001
-            QMessageBox.critical(None, "Cannot connect to MySQL",
+            QMessageBox.critical(None, "Cannot connect to SQL Server",
                                  f"{e}\n\nCheck app/config.py and run setup_db.py first.")
             sys.exit(1)
         self.login = LoginWindow(self.db)

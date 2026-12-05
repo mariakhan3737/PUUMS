@@ -1,25 +1,24 @@
 # PUUMS – Pakistan Unified Utility Management System (CS355, Group 2)
 
-Strictly 3NF, cycle-free MySQL 8.0 schema (21 tables) + complete 18-screen PyQt5 desktop application.
-Tested on **MySQL 8.0** and MariaDB 10.11, Python 3.10+.
+Strictly 3NF, cycle-free **Microsoft SQL Server (T-SQL / SSMS)** schema (21 tables) + complete 18-screen **PyQt5 + `pyodbc`** desktop application (Windows Authentication, matching Lab 10).
 
 ## 1. Setup on Windows (5 min)
 
 ```bat
 pip install -r requirements.txt
 ```
-1. Open `app/config.py` and put your MySQL root password in `DB_PASSWORD`.
+1. Open `app/config.py` and set `DB_SERVER` to your SSMS server name (e.g. `localhost\SQLEXPRESS` or `localhost`; `USE_WINDOWS_AUTH = True` uses Windows Authentication by default).
 2. Build the database (drops and recreates `puums`, then loads demo data):
    ```bat
-   python setup_db.py
+   py setup_db.py
    ```
 3. Run the app:
    ```bat
-   python main.py
+   py main.py
    ```
-Re-run `setup_db.py` right before the demo to start from clean data.
+Re-run `py setup_db.py` right before the demo to start from clean data.
 
-Alternative: run `sql/01` → `05` in MySQL Workbench in order (the DELIMITER blocks work there too).
+Alternative: open and execute `sql/01_schema.sql` → `sql/05_seed.sql` in **SSMS** in order (all scripts use standard `GO` batches).
 
 ## 2. Demo logins (password `pass123` unless noted)
 
@@ -98,8 +97,8 @@ The **"SQL executed by this screen"** panel at the bottom of every portal prints
 ## 6. Files
 
 ```
-app/config.py          MySQL connection settings
-setup_db.py            builds the database (handles DELIMITER)
+app/config.py          SQL Server / pyodbc connection settings
+setup_db.py            builds the database on SQL Server (splits on GO)
 sql/01_schema.sql      21 tables (strictly 3NF, cycle-free)
 sql/02_triggers.sql    triggers
 sql/03_views.sql       views

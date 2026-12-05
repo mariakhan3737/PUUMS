@@ -109,7 +109,7 @@ def show_complaint_history(parent, database, ticket_id):
     try:
         _, rows = database.query(
             "SELECT COALESCE(oldStatus, '-'), newStatus, changedAt "
-            "FROM ComplaintStatusLog WHERE ticketId = %s ORDER BY changedAt DESC", (ticket_id,))
+            "FROM ComplaintStatusLog WHERE ticketId = ? ORDER BY changedAt DESC", (ticket_id,))
     except db.DBError as e:
         error(parent, e)
         return

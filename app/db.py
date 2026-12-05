@@ -1,12 +1,11 @@
-"""Thin database layer. Every statement the GUI runs is sent to the SQL log
-panel, so during the demo you can show the exact query behind each screen."""
+"""Thin SQL Server (pyodbc) database layer with live SQL logging and PBKDF2 hashing."""
 import datetime
 import hashlib
 import hmac
 import re
 import secrets
 
-import pymysql
+import pyodbc
 
 from app import config
 
@@ -33,6 +32,27 @@ def on_sql(callback):
     _listeners.append(callback)
 
 
+def _format_sql(sql, params):
+    if not params:
+        return sql
+    it = iter(params)
+
+    def _rep(_):
+        try:
+            v = next(it)
+        except StopIteration:
+            return "?"
+        if v is None:
+            return "NULL"
+        if isinstance(v, bool):
+            return "1" if v else "0"
+        if isinstance(v, (int, float)):
+            return str(v)
+        return "'" + str(v).replace("'", "''") + "'"
+
+    return re.sub(r"\?", _rep, sql)
+
+
 def _emit(text):
     stamp = datetime.datetime.now().strftime("%H:%M:%S")
     redacted = re.sub(r"pbkdf2_sha256\$[^'\s]+", "[REDACTED_HASH]", text)
@@ -41,74 +61,114 @@ def _emit(text):
         cb(f"-- {stamp}\n{one_line};\n")
 
 
+def _clean_error(exc: Exception) -> str:
+    raw = exc.args[1] if len(exc.args) > 1 else str(exc)
+    # Strip ODBC driver prefixes like [Microsoft][ODBC Driver 17 for SQL Server][SQL Server]
+    cleaned = re.sub(r"(?:\[[^\]]*\])+", "", str(raw)).strip()
+    cleaned = re.sub(r"\(\d+\)\s*\(SQL\w+\)$", "", cleaned).strip()
+    return cleaned or str(exc)
+
+
+def connection_string(database: str | None = None) -> str:
+    db_name = database or config.DB_NAME
+    driver = config.DB_DRIVER
+    available = pyodbc.drivers()
+    if driver not in available:
+        for fallback in ("ODBC Driver 18 for SQL Server", "ODBC Driver 17 for SQL Server", "SQL Server"):
+            if fallback in available:
+                driver = fallback
+                break
+    trust = "TrustServerCertificate=yes;" if "18" in driver else ""
+    if config.USE_WINDOWS_AUTH:
+        return f"DRIVER={{{driver}}};SERVER={config.DB_SERVER};DATABASE={db_name};Trusted_Connection=yes;{trust}"
+    return (f"DRIVER={{{driver}}};SERVER={config.DB_SERVER};DATABASE={db_name};"
+            f"UID={config.DB_USER};PWD={config.DB_PASSWORD};{trust}")
+
+
 class DBError(Exception):
-    """Raised with the MySQL message (trigger / constraint text) for the UI."""
+    """Raised with the SQL Server message (trigger / constraint text) for the UI."""
 
 
 class Database:
     def __init__(self):
-        self.conn = pymysql.connect(
-            host=config.DB_HOST, port=config.DB_PORT, user=config.DB_USER,
-            password=config.DB_PASSWORD, database=config.DB_NAME,
-            charset="utf8mb4", collation="utf8mb4_unicode_ci", autocommit=True)
+        self.conn = pyodbc.connect(connection_string(), autocommit=True)
 
     def _run(self, cur, sql, params=None):
-        text = cur.mogrify(sql, params) if params is not None else sql
-        _emit(text)
+        _emit(_format_sql(sql, params))
         try:
-            cur.execute(sql, params)
-        except pymysql.MySQLError as e:
-            _emit(f"-- ERROR: {e.args[1] if len(e.args) > 1 else e}")
-            raise DBError(e.args[1] if len(e.args) > 1 else str(e)) from e
+            if params is not None:
+                cur.execute(sql, tuple(params))
+            else:
+                cur.execute(sql)
+        except pyodbc.Error as e:
+            msg = _clean_error(e)
+            _emit(f"-- ERROR: {msg}")
+            raise DBError(msg) from e
 
     def query(self, sql, params=None):
         """SELECT -> (column_names, rows)."""
-        with self.conn.cursor() as cur:
+        cur = self.conn.cursor()
+        try:
             self._run(cur, sql, params)
             cols = [d[0] for d in cur.description] if cur.description else []
-            rows = cur.fetchall()
-            while cur.nextset():
-                pass
-            return cols, list(rows)
+            rows = [tuple(r) for r in cur.fetchall()] if cur.description else []
+            return cols, rows
+        finally:
+            cur.close()
 
     def one(self, sql, params=None):
         _, rows = self.query(sql, params)
         return rows[0] if rows else None
 
     def execute(self, sql, params=None):
-        """INSERT/UPDATE/DELETE -> lastrowid."""
-        with self.conn.cursor() as cur:
+        """INSERT/UPDATE/DELETE -> newly inserted identity (or None)."""
+        cur = self.conn.cursor()
+        try:
             self._run(cur, sql, params)
-            while cur.nextset():
-                pass
-            return cur.lastrowid
+            if sql.lstrip().upper().startswith("INSERT"):
+                cur.execute("SELECT SCOPE_IDENTITY()")
+                r = cur.fetchone()
+                return int(r[0]) if r and r[0] is not None else None
+            return None
+        finally:
+            cur.close()
 
-    def call(self, sql, params=None, out_vars=()):
-        """CALL a procedure. Returns (result_rows, out_values)."""
-        with self.conn.cursor() as cur:
+    def call(self, sql, params=None, has_out=False):
+        """Execute a T-SQL stored procedure batch.
+        Returns (result_rows, out_tuple) when has_out=True (last result set is OUT vars)."""
+        cur = self.conn.cursor()
+        try:
             self._run(cur, sql, params)
-            rows = []
+            sets = []
             while True:
-                if cur.description:
-                    rows.extend(cur.fetchall())
+                if cur.description is not None:
+                    sets.append([tuple(r) for r in cur.fetchall()])
                 if not cur.nextset():
                     break
-        out = ()
-        if out_vars:
-            out = self.one("SELECT " + ", ".join(out_vars))
-        return rows, out
+            if has_out:
+                out = sets.pop()[0] if sets and sets[-1] else ()
+                rows = [r for s in sets for r in s]
+                return rows, out
+            return [r for s in sets for r in s], ()
+        finally:
+            cur.close()
 
     def transaction(self, statements):
-        """Run [(sql, params), ...] atomically from Python (START/COMMIT/ROLLBACK)."""
-        with self.conn.cursor() as cur:
-            self._run(cur, "START TRANSACTION")
-            try:
-                ids = []
-                for sql, params in statements:
-                    self._run(cur, sql, params)
-                    ids.append(cur.lastrowid)
-                self._run(cur, "COMMIT")
-                return ids
-            except DBError:
-                self._run(cur, "ROLLBACK")
+        """Run [(sql, params), ...] atomically on SQL Server."""
+        cur = self.conn.cursor()
+        self.conn.autocommit = False
+        try:
+            _emit("BEGIN TRANSACTION")
+            for sql, params in statements:
+                self._run(cur, sql, params)
+            self.conn.commit()
+            _emit("COMMIT TRANSACTION")
+        except (DBError, pyodbc.Error) as e:
+            self.conn.rollback()
+            _emit("ROLLBACK TRANSACTION")
+            if isinstance(e, DBError):
                 raise
+            raise DBError(_clean_error(e)) from e
+        finally:
+            self.conn.autocommit = True
+            cur.close()

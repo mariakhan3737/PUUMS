@@ -70,13 +70,13 @@ class LoginWindow(QMainWindow):
                 "       ep.jobTitle, ep.providerId, ep.regionId "
                 "FROM Users u "
                 "LEFT JOIN EmployeeProfile ep ON ep.userId = u.userId "
-                "WHERE u.cnic = %s OR u.email = %s",
+                "WHERE u.cnic = ? OR u.email = ?",
                 (key, key))
             if not row or not verify_password(self.password.text(), row[5]):
                 error(self, "Invalid CNIC/email or password.")
                 return
             user_id, cnic, email, first, last, _, role, job_title, prov_id, reg_id = row
-            self.db.execute("UPDATE Users SET lastLogin = NOW() WHERE userId = %s", (user_id,))
+            self.db.execute("UPDATE Users SET lastLogin = GETDATE() WHERE userId = ?", (user_id,))
             user = {
                 "userId": user_id,
                 "username": cnic or email,
@@ -156,7 +156,7 @@ class LoginWindow(QMainWindow):
             error(self, "Please fill in name, CNIC, password and address.")
             return
         try:
-            self.db.call("CALL sp_RegisterCitizen(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            self.db.call("EXEC sp_RegisterCitizen ?,?,?,?,?,?,?,?,?,?,?",
                          (v["cnic"], v["first"], v["last"], v["phone"], v["email"] or None,
                           hash_password(v["pw"]), v["house"], v["street"], v["area"],
                           self.region.currentData(), self.ptype.currentText()))

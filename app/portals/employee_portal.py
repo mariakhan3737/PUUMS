@@ -16,7 +16,7 @@ class EmployeePortal(PortalWindow):
         scope = database.one(
             "SELECT r.regionName, p.providerName, p.utilityType FROM EmployeeProfile e "
             "LEFT JOIN Region r ON r.regionId = e.regionId "
-            "LEFT JOIN Provider p ON p.providerId = e.providerId WHERE e.userId = %s",
+            "LEFT JOIN Provider p ON p.providerId = e.providerId WHERE e.userId = ?",
             (user["userId"],))
         user["scope"] = f"{scope[1]} ({scope[2]}) · {scope[0]}"
         self.queue = TaskQueueTab(self)
@@ -54,7 +54,7 @@ class TaskQueueTab(QWidget):
         try:
             _, rows = self.p.db.query(
                 "SELECT taskRef, customer, taskType, area, status, taskDate "
-                "FROM vw_EmployeeTaskQueue WHERE regionId = %s AND providerId = %s "
+                "FROM vw_EmployeeTaskQueue WHERE regionId = ? AND providerId = ? "
                 "ORDER BY taskDate", (u["regionId"], u["providerId"]))
         except DBError as e:
             error(self, e)
@@ -127,16 +127,16 @@ class MeterReadingTab(QWidget):
             row = self.p.db.one(
                 "SELECT sc.connectionId, CONCAT(u.firstName, ' ', u.lastName), pr.providerName, "
                 "       sc.consumerNo, sc.meterNo, pa.fullAddress, "
-                "       (SELECT currentReading FROM MeterReading m WHERE m.connectionId = sc.connectionId "
-                "         ORDER BY readingMonth DESC LIMIT 1), "
-                "       (SELECT readingMonth FROM MeterReading m WHERE m.connectionId = sc.connectionId "
-                "         ORDER BY readingMonth DESC LIMIT 1) "
+                "       (SELECT TOP 1 currentReading FROM MeterReading m WHERE m.connectionId = sc.connectionId "
+                "         ORDER BY readingMonth DESC), "
+                "       (SELECT TOP 1 readingMonth FROM MeterReading m WHERE m.connectionId = sc.connectionId "
+                "         ORDER BY readingMonth DESC) "
                 "FROM ServiceConnection sc "
                 "JOIN Provider pr ON pr.providerId = sc.providerId "
                 "JOIN vw_PremiseAddress pa ON pa.premiseId = sc.premiseId "
                 "JOIN Users u ON u.userId = pa.ownerUserId "
-                "WHERE (sc.consumerNo = %s OR sc.meterNo = %s) "
-                "  AND sc.providerId = %s AND pa.regionId = %s AND sc.status = 'Active'",
+                "WHERE (sc.consumerNo = ? OR sc.meterNo = ?) "
+                "  AND sc.providerId = ? AND pa.regionId = ? AND sc.status = 'Active'",
                 (key, key, u["providerId"], u["regionId"]))
         except DBError as e:
             error(self, e)
@@ -161,10 +161,10 @@ class MeterReadingTab(QWidget):
 
     def load_history(self):
         _, rows = self.p.db.query(
-            "SELECT DATE_FORMAT(mru.readingMonth, '%%b %%Y'), mru.readingDate, mru.previousReading, "
+            "SELECT FORMAT(mru.readingMonth, 'MMM yyyy'), mru.readingDate, mru.previousReading, "
             "       mru.currentReading, mru.unitsConsumed, CONCAT(u.firstName, ' ', u.lastName) "
             "FROM vw_MeterReadingUsage mru JOIN Users u ON u.userId = mru.recordedByUserId "
-            "WHERE mru.connectionId = %s ORDER BY mru.readingMonth DESC", (self.conn,))
+            "WHERE mru.connectionId = ? ORDER BY mru.readingMonth DESC", (self.conn,))
         fill_table(self.history, ["Month", "Entered", "Previous", "Current", "Units", "Entered by"], rows)
 
     def save(self):
@@ -172,7 +172,7 @@ class MeterReadingTab(QWidget):
         try:
             self.p.db.execute(
                 "INSERT INTO MeterReading (readingMonth, readingDate, currentReading, connectionId, recordedByUserId) "
-                "VALUES (%s, CURDATE(), %s, %s, %s)",
+                "VALUES (?, CAST(GETDATE() AS DATE), ?, ?, ?)",
                 (f"{d.year()}-{d.month():02d}-01", round(self.value.value(), 2),
                  self.conn, self.p.user["userId"]))
             info(self, "Reading saved.")
@@ -253,7 +253,7 @@ class DispatchUpdateTab(QWidget):
                 "JOIN vw_PremiseAddress pa ON pa.premiseId   = tr.premiseId "
                 "JOIN Users cu             ON cu.userId      = pa.ownerUserId "
                 "JOIN TankerRate r         ON r.tankerRateId = tr.tankerRateId "
-                "WHERE pa.regionId = %s AND r.providerId = %s AND tr.status IN ('Pending','Dispatched') "
+                "WHERE pa.regionId = ? AND r.providerId = ? AND tr.status IN ('Pending','Dispatched') "
                 "ORDER BY tr.deliveryDate, tr.requestId", (u["regionId"], u["providerId"]))
             _, cmps = self.p.db.query(
                 "SELECT c.ticketId, CONCAT(cu.firstName, ' ', cu.lastName), pa.area, "
@@ -262,7 +262,7 @@ class DispatchUpdateTab(QWidget):
                 "JOIN ServiceConnection sc ON sc.connectionId = c.connectionId "
                 "JOIN vw_PremiseAddress pa ON pa.premiseId    = sc.premiseId "
                 "JOIN Users cu             ON cu.userId       = pa.ownerUserId "
-                "WHERE pa.regionId = %s AND sc.providerId = %s AND c.status <> 'Resolved' "
+                "WHERE pa.regionId = ? AND sc.providerId = ? AND c.status <> 'Resolved' "
                 "ORDER BY c.filingDate", (u["regionId"], u["providerId"]))
         except DBError as e:
             error(self, e)
@@ -283,7 +283,7 @@ class DispatchUpdateTab(QWidget):
                     "SELECT t.vehicleNo, CONCAT(t.vehicleNo, ' (', t.capacityLiters, ' L · ', "
                     "       u.firstName, ' ', u.lastName, ')') "
                     "FROM Tanker t JOIN Users u ON u.userId = t.driverUserId "
-                    "WHERE t.status = 'Available' AND t.capacityLiters = %s ORDER BY t.vehicleNo", (cap,))
+                    "WHERE t.status = 'Available' AND t.capacityLiters = ? ORDER BY t.vehicleNo", (cap,))
             else:
                 _, rows = self.p.db.query(
                     "SELECT t.vehicleNo, CONCAT(t.vehicleNo, ' (', t.capacityLiters, ' L · ', "
@@ -306,7 +306,9 @@ class DispatchUpdateTab(QWidget):
             info(self, "No available tanker with a driver matches this capacity.")
             return
         try:
-            _, (msg,) = self.p.db.call("CALL sp_AssignTanker(%s, %s, @msg)", (row[0], vno), out_vars=("@msg",))
+            _, (msg,) = self.p.db.call(
+                "DECLARE @msg VARCHAR(255); EXEC sp_AssignTanker ?, ?, @msg OUTPUT; SELECT @msg;",
+                (row[0], vno), has_out=True)
             info(self, msg)
             self.refresh()
             self.p.refresh_all(exclude=self)
@@ -322,7 +324,7 @@ class DispatchUpdateTab(QWidget):
             info(self, "Only Dispatched requests can be marked Delivered.")
             return
         try:
-            self.p.db.execute("UPDATE TankerRequest SET status = %s WHERE requestId = %s",
+            self.p.db.execute("UPDATE TankerRequest SET status = ? WHERE requestId = ?",
                               (new_status, row[0]))
             info(self, f"Request #{row[0]} marked {new_status}.")
             self.refresh()
@@ -343,8 +345,8 @@ class DispatchUpdateTab(QWidget):
             return
         try:
             self.p.db.execute(
-                "UPDATE Complaint SET status = %s, resolutionNotes = %s, assignedEmployeeId = %s "
-                "WHERE ticketId = %s",
+                "UPDATE Complaint SET status = ?, resolutionNotes = ?, assignedEmployeeId = ? "
+                "WHERE ticketId = ?",
                 (self.cmp_status.currentText(), self.cmp_notes.text().strip() or None,
                  self.p.user["userId"], row[0]))
             info(self, f"Complaint #{row[0]} updated.")
