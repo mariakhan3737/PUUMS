@@ -78,12 +78,14 @@ class MeterReadingTab(QWidget):
                             f"Only connections for {portal.user['scope']} can be found "
                             "(water tankers are not metered)"))
         s = QHBoxLayout()
-        self.search = QLineEdit()
-        self.search.setPlaceholderText("Consumer No. / Meter No.   e.g. SG-7788-2210")
-        self.search.returnPressed.connect(self.lookup)
-        btn = QPushButton("Search")
+        self.conn_box = QComboBox()
+        self.conn_box.setEditable(True)
+        self.conn_box.setInsertPolicy(QComboBox.NoInsert)
+        self.conn_box.lineEdit().setPlaceholderText("Select or type Consumer No. / Meter No.")
+        self.conn_box.currentIndexChanged.connect(self.lookup)
+        btn = QPushButton("Load")
         btn.clicked.connect(self.lookup)
-        s.addWidget(self.search)
+        s.addWidget(self.conn_box, 1)
         s.addWidget(btn)
         lay.addLayout(s)
 
@@ -117,27 +119,66 @@ class MeterReadingTab(QWidget):
         lay.addWidget(self.history)
 
     def refresh(self):
-        if self.conn:
+        u = self.p.user
+        prev_cid = self.conn
+        try:
+            _, rows = self.p.db.query(
+                "SELECT sc.connectionId, CONCAT(sc.consumerNo, ' / ', sc.meterNo, ' · ', "
+                "       u.firstName, ' ', u.lastName, ' · ', pa.area) "
+                "FROM ServiceConnection sc "
+                "JOIN vw_PremiseAddress pa ON pa.premiseId = sc.premiseId "
+                "JOIN Users u ON u.userId = pa.ownerUserId "
+                "WHERE sc.providerId = ? AND pa.regionId = ? AND sc.status = 'Active' "
+                "ORDER BY sc.consumerNo",
+                (u["providerId"], u["regionId"]))
+        except DBError as e:
+            error(self, e)
+            return
+        self.conn_box.blockSignals(True)
+        self.conn_box.clear()
+        for cid, label in rows:
+            self.conn_box.addItem(label, cid)
+        if prev_cid is not None:
+            idx = self.conn_box.findData(prev_cid)
+            if idx >= 0:
+                self.conn_box.setCurrentIndex(idx)
+        self.conn_box.blockSignals(False)
+        if self.conn_box.count() > 0:
             self.lookup()
 
     def lookup(self):
-        key = self.search.text().strip()
+        cid = self.conn_box.currentData()
+        key = self.conn_box.currentText().strip()
         u = self.p.user
         try:
-            row = self.p.db.one(
-                "SELECT sc.connectionId, CONCAT(u.firstName, ' ', u.lastName), pr.providerName, "
-                "       sc.consumerNo, sc.meterNo, pa.fullAddress, "
-                "       (SELECT TOP 1 currentReading FROM MeterReading m WHERE m.connectionId = sc.connectionId "
-                "         ORDER BY readingMonth DESC), "
-                "       (SELECT TOP 1 readingMonth FROM MeterReading m WHERE m.connectionId = sc.connectionId "
-                "         ORDER BY readingMonth DESC) "
-                "FROM ServiceConnection sc "
-                "JOIN Provider pr ON pr.providerId = sc.providerId "
-                "JOIN vw_PremiseAddress pa ON pa.premiseId = sc.premiseId "
-                "JOIN Users u ON u.userId = pa.ownerUserId "
-                "WHERE (sc.consumerNo = ? OR sc.meterNo = ?) "
-                "  AND sc.providerId = ? AND pa.regionId = ? AND sc.status = 'Active'",
-                (key, key, u["providerId"], u["regionId"]))
+            if cid is not None and self.conn_box.itemText(self.conn_box.currentIndex()) == key:
+                row = self.p.db.one(
+                    "SELECT sc.connectionId, CONCAT(u.firstName, ' ', u.lastName), pr.providerName, "
+                    "       sc.consumerNo, sc.meterNo, pa.fullAddress, "
+                    "       (SELECT TOP 1 currentReading FROM MeterReading m WHERE m.connectionId = sc.connectionId "
+                    "         ORDER BY readingMonth DESC), "
+                    "       (SELECT TOP 1 readingMonth FROM MeterReading m WHERE m.connectionId = sc.connectionId "
+                    "         ORDER BY readingMonth DESC) "
+                    "FROM ServiceConnection sc "
+                    "JOIN Provider pr ON pr.providerId = sc.providerId "
+                    "JOIN vw_PremiseAddress pa ON pa.premiseId = sc.premiseId "
+                    "JOIN Users u ON u.userId = pa.ownerUserId "
+                    "WHERE sc.connectionId = ?", (cid,))
+            else:
+                row = self.p.db.one(
+                    "SELECT sc.connectionId, CONCAT(u.firstName, ' ', u.lastName), pr.providerName, "
+                    "       sc.consumerNo, sc.meterNo, pa.fullAddress, "
+                    "       (SELECT TOP 1 currentReading FROM MeterReading m WHERE m.connectionId = sc.connectionId "
+                    "         ORDER BY readingMonth DESC), "
+                    "       (SELECT TOP 1 readingMonth FROM MeterReading m WHERE m.connectionId = sc.connectionId "
+                    "         ORDER BY readingMonth DESC) "
+                    "FROM ServiceConnection sc "
+                    "JOIN Provider pr ON pr.providerId = sc.providerId "
+                    "JOIN vw_PremiseAddress pa ON pa.premiseId = sc.premiseId "
+                    "JOIN Users u ON u.userId = pa.ownerUserId "
+                    "WHERE (sc.consumerNo = ? OR sc.meterNo = ?) "
+                    "  AND sc.providerId = ? AND pa.regionId = ? AND sc.status = 'Active'",
+                    (key, key, u["providerId"], u["regionId"]))
         except DBError as e:
             error(self, e)
             return

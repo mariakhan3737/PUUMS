@@ -343,8 +343,12 @@ class ProviderRegionTab(QWidget):
         rbox = QGroupBox("Operating regions")
         rl = QVBoxLayout(rbox)
         rf = QHBoxLayout()
-        self.r_name, self.r_city, self.r_prov = QLineEdit(), QLineEdit("Karachi"), QLineEdit("Sindh")
+        self.r_name = QLineEdit()
         self.r_name.setPlaceholderText("Region name")
+        self.r_city, self.r_prov = QComboBox(), QComboBox()
+        for cb, ph in ((self.r_city, "City"), (self.r_prov, "Province")):
+            cb.setEditable(True)
+            cb.lineEdit().setPlaceholderText(ph)
         for w in (self.r_name, self.r_city, self.r_prov):
             rf.addWidget(w)
         rl.addLayout(rf)
@@ -376,9 +380,20 @@ class ProviderRegionTab(QWidget):
                 "FROM Region r JOIN City c ON c.cityId = r.cityId "
                 "LEFT JOIN Premise p ON p.regionId = r.regionId "
                 "GROUP BY r.regionId, r.regionName, c.cityName, c.province ORDER BY r.regionId")
+            _, cities = self.p.db.query("SELECT DISTINCT cityName FROM City ORDER BY cityName")
+            _, provs_list = self.p.db.query("SELECT DISTINCT province FROM City ORDER BY province")
         except DBError as e:
             error(self, e)
             return
+        cur_c, cur_p = self.r_city.currentText(), self.r_prov.currentText()
+        self.r_city.clear()
+        self.r_city.addItems([c[0] for c in cities])
+        if cur_c:
+            self.r_city.setCurrentText(cur_c)
+        self.r_prov.clear()
+        self.r_prov.addItems([p[0] for p in provs_list])
+        if cur_p:
+            self.r_prov.setCurrentText(cur_p)
         fill_table(self.ptable, ["ID", "Provider", "Utility", "Contact", "Department", "Connections"], provs)
         fill_table(self.rtable, ["ID", "Region", "City", "Province", "Premises"], regs)
 
@@ -394,8 +409,8 @@ class ProviderRegionTab(QWidget):
         row = selected_row(self.rtable)
         if row:
             self.r_name.setText(row[1])
-            self.r_city.setText(row[2])
-            self.r_prov.setText(row[3])
+            self.r_city.setCurrentText(row[2])
+            self.r_prov.setCurrentText(row[3])
 
     def _run(self, sql, params):
         try:
@@ -425,7 +440,7 @@ class ProviderRegionTab(QWidget):
             self._run("DELETE FROM Provider WHERE providerId = ?", (row[0],))
 
     def _rvals(self):
-        return (self.r_name.text().strip(), self.r_city.text().strip(), self.r_prov.text().strip())
+        return (self.r_name.text().strip(), self.r_city.currentText().strip(), self.r_prov.currentText().strip())
 
     def add_region(self):
         name, city, prov = self._rvals()
