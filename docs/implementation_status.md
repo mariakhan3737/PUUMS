@@ -3,7 +3,7 @@
 *Document Type:* Systems Engineering Verification, Implementation Baseline & Gap Analysis Document  
 *Course:* CS/CE 355/373 – Database Systems, Habib University (Fall 2026)  
 *Authors:* Maria Khan (`mk10000`), Basil Saeed Bari (`bb09892`) – Group 2 (Section L6, Batch 2028)  
-*Project Baseline:* Interim Milestone Evaluation  
+*Project Baseline:* Final Milestone – 100% Implementation Complete (18/18 Screens, Strictly 3NF Cycle-Free Schema)  
 
 ---
 
@@ -27,21 +27,21 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 | Req ID | Requirement Category & Description | Course Rubric Mapping | System Implementation Target | Status | Implementation Evidence |
 |---|---|---|---|---|---|
-| **FR-01** | **Unified Citizen Identity & Multi-Premise Management** | Module 1 | Premise registration, CNIC primary key binding, multi-premise linking. | **IMPLEMENTED** | `sp_RegisterCitizen`, `Premise`, `Citizen`, Screen 2, Screen 13. |
+| **FR-01** | **Unified Citizen Identity & Multi-Premise Management** | Module 1 | Premise registration, unified `Users` table, CNIC constraint, multi-premise linking. | **IMPLEMENTED** | `sp_RegisterCitizen`, `Users`, `Premise`, Screen 2, Screen 13. |
 | **FR-02** | **Service Connection & Anti-Collision Mapping** | Module 1 | Linking premises to utilities with `UNIQUE(premiseId, providerId)`. | **IMPLEMENTED** | `ServiceConnection` table, Screen 13, Screen 7. |
-| **FR-03** | **Manual Consumption Logging & Validation** | Module 2 | Monthly meter reading with historical sanity checks and monotonicity. | **IMPLEMENTED** | `MeterReading` table, `trg_validate_meter_reading`, Screen 7. |
-| **FR-04** | **Cascading Tier Billing Engine** | Module 3 | Dynamic slab pricing, FPA, GST, cross-service tanker arrear rolls. | **IMPLEMENTED** | `sp_CalculateCascadingTariff`, `sp_GenerateMonthlyBills`, Screen 18. |
-| **FR-05** | **ACID Consolidated Payment Settlement** | Module 5 / **Rubric #1** | Multi-bill, multi-utility payment with OCC, atomic commit/rollback. | **IMPLEMENTED** | `sp_ProcessPayment`, `PaymentAllocation`, `Bill.occVersion`, Screen 4. |
+| **FR-03** | **Manual Consumption Logging & Validation** | Module 2 | Monthly meter reading with monotonic trigger checks and `LAG()` usage derivation. | **IMPLEMENTED** | `MeterReading`, `trg_validate_meter_reading`, `vw_MeterReadingUsage`, Screen 7. |
+| **FR-04** | **Cascading Tier Billing Engine** | Module 3 | Dynamic slab pricing, FPA, GST, premise-accurate tanker arrear rollover (`isBilled`). | **IMPLEMENTED** | `sp_CalculateCascadingTariff`, `sp_GenerateMonthlyBills`, Screen 18. |
+| **FR-05** | **ACID Consolidated Payment Settlement** | Module 5 / **Rubric #1** | Multi-bill, multi-utility payment with OCC, atomic commit/rollback, `PaymentAttemptLog`. | **IMPLEMENTED** | `sp_ProcessPayment`, `Payment`, `PaymentAllocation`, `PaymentAttemptLog`, Screen 4. |
 | **FR-06** | **Operational Reporting & Heatmaps** | Module 6 | Receivables, debt aging, collection efficiency %, consumption heatmap. | **IMPLEMENTED** | `vw_CollectionEfficiency`, `vw_OutstandingDebt`, `vw_RegionalConsumption`, Screen 9. |
-| **FR-07** | **Regulatory Tariff Schedule Setup** | Module 3 / **Rubric #2** | CRUD for NEPRA/OGRA tiered slabs with effective-date versioning. | **IMPLEMENTED** | `Tariff`, `TariffSlab`, `trg_prevent_overlapping_tariff`, Screen 10. |
-| **FR-08** | **Provider & Jurisdictional Region Setup** | Module 1 / **Rubric #2** | Administrative management of utility entities and geographic sectors. | **IMPLEMENTED** | `Provider`, `Region` tables, Screen 11. |
-| **FR-09** | **Fleet & Staff Provisioning Setup** | Module 4 / **Rubric #2** | Water tanker fleet registry and employee account creation. | **PARTIALLY IMPLEMENTED** | DB Procedures & Tables Ready (`sp_ProvisionEmployee`, `Tanker`); UI Screen 12 pending. |
-| **FR-10** | **On-Demand Water Tanker Booking** | Module 4 | Citizen booking with capacity-tier pricing and delivery tracking. | **PARTIALLY IMPLEMENTED** | DB Engine Ready (`TankerRequest`, `TankerRate`); UI Screen 5 pending. |
-| **FR-11** | **Tanker Dispatch & Driver Logistics** | Module 4 | Vehicle assignment, pessimistic reservation locks, status sync. | **PARTIALLY IMPLEMENTED** | DB Ready (`sp_AssignTanker`, `trg_tanker_status_sync`); UI Screen 8 pending. |
-| **FR-12** | **Utility Complaints & Lifecycle Auditing** | Module 4 | Ticket logging, status progression, trigger-driven audit logging. | **PARTIALLY IMPLEMENTED** | DB Ready (`Complaint`, `ComplaintStatusLog`, `trg_complaint_status_log`); UI Screen 15 pending. |
-| **FR-13** | **Tanker Rate Pricing Setup** | Module 4 | Base rates and urgency surcharges per capacity tier. | **PARTIALLY IMPLEMENTED** | DB Ready (`TankerRate` table); UI Screen 17 pending. |
-| **NFR-01** | **Database Normalization (3NF)** | Systems Architecture | Eliminating partial and transitive dependencies, zero stored derived metrics. | **IMPLEMENTED** | Schema decomposition, 8 dynamic SQL Views deriving balances. |
-| **NFR-02** | **Role-Based Access Control (RBAC)** | Security Architecture | Zero role dropdowns, SHA-256 hashing, geographic/departmental scoping. | **IMPLEMENTED** | `UserAccount`, `login_window.py`, parameter-bound queries in portals. |
+| **FR-07** | **Regulatory Tariff Schedule Setup** | Module 3 / **Rubric #2** | CRUD for NEPRA/OGRA tiered slabs with effective-date `UNIQUE` + slab-overlap trigger. | **IMPLEMENTED** | `Tariff`, `TariffSlab`, `trg_validate_tariff_slab_overlap`, Screen 10. |
+| **FR-08** | **Provider & Jurisdictional Region Setup** | Module 1 / **Rubric #2** | Administrative management of utility providers and normalized `City → Region` sectors. | **IMPLEMENTED** | `Provider`, `City`, `Region` tables, Screen 11. |
+| **FR-09** | **Fleet & Staff Provisioning Setup** | Module 4 / **Rubric #2** | Water tanker fleet registry and atomic staff provisioning (`Users` + `EmployeeProfile`). | **IMPLEMENTED** | `sp_ProvisionEmployee`, `Tanker`, `EmployeeProfile`, Screen 12 (`FleetStaffTab`). |
+| **FR-10** | **On-Demand Water Tanker Booking** | Module 4 | Citizen booking with versioned `TankerRate` pricing, live cost estimate, and cancellation. | **IMPLEMENTED** | `TankerRequest`, `TankerRate`, Screen 5 (`TankerBookingTab`). |
+| **FR-11** | **Tanker Dispatch & Driver Logistics** | Module 4 | Vehicle assignment with `FOR UPDATE` locking on request & tanker, status sync. | **IMPLEMENTED** | `sp_AssignTanker`, `trg_tanker_status_sync`, Screen 8 (`DispatchUpdateTab`). |
+| **FR-12** | **Utility Complaints & Lifecycle Auditing** | Module 4 | Ticket logging against `ServiceConnection`, status progression, trigger-driven audit log. | **IMPLEMENTED** | `Complaint`, `ComplaintStatusLog`, `trg_complaint_status_log`, Screen 15 (`ComplaintsTab`), Screen 8. |
+| **FR-13** | **Tanker Rate Pricing Setup** | Module 4 | Versioned base rates and urgency surcharges per provider and capacity tier. | **IMPLEMENTED** | `TankerRate` table, Screen 17 (`TankerRatesTab`). |
+| **NFR-01** | **Database Normalization (3NF & Cycle-Free)** | Systems Architecture | 21-table strictly 3NF schema with zero circular FK loops and 10 derived SQL views. | **IMPLEMENTED** | `sql/01_schema.sql`, `sql/03_views.sql` (0 directed cycles, 0 redundant triangles). |
+| **NFR-02** | **Role-Based Access Control (RBAC)** | Security Architecture | Zero role dropdowns, salted PBKDF2-SHA256 hashing, SQL log redaction, scoped queries. | **IMPLEMENTED** | `Users`, `EmployeeProfile`, `app/db.py`, `login_window.py`, portals. |
 | **NFR-03** | **Real-Time SQL Execution Audit** | Pedagogical / Viva Tool | Transparent GUI logging of all executed SQL statements with parameters. | **IMPLEMENTED** | `db.py` (`on_sql`), `ui_common.py` (`SqlLogDock`), bottom dock on all portals. |
 | **NFR-04** | **Zero-Dependency Portable Distribution** | Deployment / Release | Standalone Windows `.exe` packaged without dev pollution. | **IMPLEMENTED** | Isolated `packaging/` suite (`build_exe.py`, `build.bat`, `run_exe.py`). |
 
@@ -51,9 +51,8 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 ### Overview Summary
 - **Total Screens in System Specification:** 18
-- **Fully Implemented & Interactive Screens:** 12 (Screens 1, 2, 3, 4, 6, 7, 9, 10, 11, 13, 14, 16, 18) $\rightarrow$ **66.7% (Exceeds 50% Interim Goal)**
-- **Screens with Complete DB Objects but Pending UI:** 5 (Screens 5, 8, 12, 15, 17) $\rightarrow$ Scheduled for Final Milestone.
-- *(Note: Screen 14 is a modal dialog and Screen 18 is an admin tab, bringing total interactive view units to 13).*
+- **Fully Implemented & Interactive Screens:** **18 of 18 (100% Complete)** — Screens 1–18 all wired to the strictly 3NF 21-table schema with live cross-tab synchronization (`PortalWindow.refresh_all()`).
+- **Pending UI Placeholders:** **0** (all `PlaceholderTab` instances replaced with full interactive screens).
 
 ---
 
@@ -163,21 +162,9 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 ### SCREEN 5: On-Demand Water Tanker Booking
 - **User Role:** Citizen.
-- **Physical File:** `citizen_portal.py` (Tab 5 - Currently instantiated as `PlaceholderTab(5, "Tanker Booking", ...)`).
-- **Implementation Status:** **PENDING FINAL MILESTONE (Backend 100% Implemented, UI 0%)**
-- **What IS Implemented in Database:**
-  - `TankerRate` table containing pricing tiers (1,000L = Rs. 1,500; 2,000L = Rs. 2,500; 5,000L = Rs. 5,500; plus urgency surcharges).
-  - `TankerRequest` table with fields `(requestId, deliveryDate, urgency, deliveryAddress, status, cnic, vehicleNo, capacityTier, cost)`.
-  - Price snapshotting logic: `cost` is recorded at order creation time.
-  - Monthly billing integration: `sp_GenerateMonthlyBills` automatically queries delivered requests from `TankerRequest` and rolls them into KWSC piped water bills.
-- **What is NOT Implemented (Engineering Gap for Final Milestone):**
-  - UI Dialog / Tab with:
-    - Capacity tier selection (`QComboBox`: 1000L, 2000L, 5000L) with live price update.
-    - Delivery Date picker (`QDateEdit`).
-    - Urgency selector (`QRadioButton`: Standard / Urgent).
-    - Delivery Address field (`QLineEdit` pre-filled with citizen's primary premise).
-    - "Book Tanker" button executing `INSERT INTO TankerRequest`.
-    - Active Requests tracking grid showing status (`Pending`, `Dispatched`, `Delivered`).
+- **Physical File:** `app/portals/citizen_portal.py` (Class `TankerBookingTab`).
+- **Implementation Status:** **FULLY IMPLEMENTED (100%)**
+- **UI & Database Logic:** Premise selector (`vw_PremiseAddress`), latest `TankerRate` tier selector with live estimated cost, urgency (`Standard`/`Urgent`), delivery date picker, `INSERT INTO TankerRequest`, tracking grid, and pending-request cancellation. Delivered unbilled requests (`isBilled = FALSE`) roll onto the premise's monthly bill via `sp_GenerateMonthlyBills`.
 
 ---
 
@@ -243,17 +230,9 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 ### SCREEN 8: Request & Dispatch Update
 - **User Role:** Employee / Dispatcher.
-- **Physical File:** `employee_portal.py` (Tab 3 - Currently instantiated as `PlaceholderTab(8, "Request & Dispatch Update", ...)`).
-- **Implementation Status:** **PENDING FINAL MILESTONE (Backend 100% Implemented, UI 0%)**
-- **What IS Implemented in Database:**
-  - Stored procedure `sp_AssignTanker(p_requestId, p_vehicleNo, @msg)` with pessimistic locking (`FOR UPDATE`), availability verification, capacity tier check, and transaction rollback.
-  - Trigger `trg_tanker_status_sync` synchronizing `Tanker.status = 'Busy'` upon dispatch and `'Available'` upon delivery.
-  - Trigger `trg_complaint_status_log` logging every complaint transition.
-- **What is NOT Implemented (Engineering Gap for Final Milestone):**
-  - UI Tab featuring:
-    - Splitter layout: Top half for Tanker Dispatch, Bottom half for Complaint Resolution.
-    - Tanker Dispatch controls: Pending request selector, vehicle/driver combo box filtered by matching capacity tier and `status = 'Available'`, and "Dispatch Tanker" button calling `sp_AssignTanker`.
-    - Complaint Resolution controls: Open complaints selector, resolution notes `QPlainTextEdit`, and status dropdown (`In Progress` / `Resolved`).
+- **Physical File:** `app/portals/employee_portal.py` (Class `DispatchUpdateTab`).
+- **Implementation Status:** **FULLY IMPLEMENTED (100%)**
+- **UI & Database Logic:** Vertical splitter for (1) Tanker Dispatch & Delivery (`sp_AssignTanker` with `FOR UPDATE` on both `TankerRequest` and `Tanker`, matching available vehicles with drivers, Mark Delivered / Cancel triggering `trg_tanker_status_sync`), and (2) Complaint Resolution (`UPDATE Complaint` triggering `trg_complaint_status_log`). Refreshes `TaskQueueTab` immediately.
 
 ---
 
@@ -320,16 +299,9 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 ### SCREEN 12: Fleet & Staff Configuration (Setup Screen 3 – Rubric #2)
 - **User Role:** Admin.
-- **Physical File:** `admin_portal.py` (Tab 4 - Currently instantiated as `PlaceholderTab(12, "Fleet & Staff Configuration", ...)`).
-- **Implementation Status:** **PENDING FINAL MILESTONE (Backend 100% Implemented, UI 0%)**
-- **What IS Implemented in Database:**
-  - `sp_ProvisionEmployee` stored procedure creating `UserAccount` and `Employee` in one atomic transaction with `SHA2(password, 256)`.
-  - `Tanker` table with fields `(vehicleNo, capacityLiters, status, lastMaintenanceDate, capacityTier, driverId)`.
-  - Foreign keys linking tankers to capacity tiers and drivers.
-- **What is NOT Implemented (Engineering Gap for Final Milestone):**
-  - UI Tab featuring:
-    - *Fleet Management Section:* Input fields for Vehicle No (Plate), Capacity Liters, Capacity Tier dropdown, Driver assignment dropdown, and Maintenance Date picker. CRUD table for tankers.
-    - *Staff Provisioning Section:* Input fields for Employee Name, Phone, Email, Role dropdown (Meter Reader, Dispatcher, Driver, Admin), Department, Assigned Provider, Assigned Region, and Password. "Provision Staff" button invoking `sp_ProvisionEmployee`.
+- **Physical File:** `app/portals/admin_portal.py` (Class `FleetStaffTab`).
+- **Implementation Status:** **FULLY IMPLEMENTED (100%)**
+- **UI & Database Logic:** Dual-panel splitter for (1) Water Tanker Fleet CRUD (`Tanker` table with driver assignment from `EmployeeProfile`), and (2) Staff Provisioning invoking `sp_ProvisionEmployee` with client-side salted PBKDF2-SHA256 hashing (`Users` + `EmployeeProfile` atomically).
 
 ---
 
@@ -372,17 +344,9 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 ### SCREEN 15: Helpdesk & Customer Complaints
 - **User Role:** Citizen.
-- **Physical File:** `citizen_portal.py` (Tab 6 - Currently instantiated as `PlaceholderTab(15, "Helpdesk & Complaints", ...)`).
-- **Implementation Status:** **PENDING FINAL MILESTONE (Backend 100% Implemented, UI 0%)**
-- **What IS Implemented in Database:**
-  - `Complaint` table storing tickets with `(ticketId, category, filingDate, description, status, resolutionNotes, cnic, premiseId, employeeId, providerId)`.
-  - `ComplaintStatusLog` table capturing full state transitions.
-  - `trg_complaint_status_log` audit trigger firing on every update.
-  - Check constraints restricting `category IN ('Outage','Billing Error','Meter Fault','Leakage')` and `status IN ('Open','In Progress','Resolved')`.
-- **What is NOT Implemented (Engineering Gap for Final Milestone):**
-  - UI Tab featuring:
-    - "Lodge New Complaint" Form: Premise dropdown, Utility dropdown, Category selector (`QComboBox`), Description text box (`QPlainTextEdit`), and "Submit Complaint" button.
-    - "My Complaints History" Table: Columns for Ticket #, Date, Utility, Category, Status, Resolution Notes.
+- **Physical File:** `app/portals/citizen_portal.py` (Class `ComplaintsTab`).
+- **Implementation Status:** **FULLY IMPLEMENTED (100%)**
+- **UI & Database Logic:** Service-connection selector (`ServiceConnection` → `Premise` + `Provider`), category selector (`Outage`, `Billing Error`, `Meter Fault`, `Leakage`), description input, `INSERT INTO Complaint`, and live complaints history table showing status, assigned employee, and resolution notes.
 
 ---
 
@@ -405,19 +369,9 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 ### SCREEN 17: Tanker Rate Configuration
 - **User Role:** Admin.
-- **Physical File:** `admin_portal.py` (Tab 5 - Currently instantiated as `PlaceholderTab(17, "Tanker Rate Configuration", ...)`).
-- **Implementation Status:** **PENDING FINAL MILESTONE (Backend 100% Implemented, UI 0%)**
-- **What IS Implemented in Database:**
-  - `TankerRate` table with columns `(capacityTier, baseFlatRate, urgencySurcharge, effectiveDate)`.
-  - Pre-seeded tiers (1000L, 2000L, 5000L).
-- **What is NOT Implemented (Engineering Gap for Final Milestone):**
-  - UI Tab featuring:
-    - Tier selection dropdown (1000L, 2000L, 5000L).
-    - Base Flat Rate input spinner (`QDoubleSpinBox`).
-    - Urgency Surcharge input spinner (`QDoubleSpinBox`).
-    - Effective Date picker (`QDateEdit`).
-    - "Update Logistics Pricing" button executing `UPDATE TankerRate`.
-    - Live table showing current pricing schedule.
+- **Physical File:** `app/portals/admin_portal.py` (Class `TankerRatesTab`).
+- **Implementation Status:** **FULLY IMPLEMENTED (100%)**
+- **UI & Database Logic:** Full CRUD (`ADD`, `UPDATE`, `DELETE`) on versioned `TankerRate (providerId, capacityLiters, baseFlatRate, urgencySurcharge, effectiveDate)` with live schedule table and automatic sibling-tab refresh.
 
 ---
 
@@ -443,18 +397,13 @@ The system adheres to the Accreditation Board for Engineering and Technology (AB
 
 ## 4. Comprehensive Systems Delta & Gap Matrix
 
-| Architectural Layer | Component / Feature | As-Built Implementation (Current Baseline) | Gap / What is NOT Yet Implemented | Planned Resolution Phase |
-|---|---|---|---|---|
-| **User Interface (UI)** | **Screen 5 (Tanker Booking)** | Active placeholder tab documenting DB backend objects. | Complete booking dialog, capacity dropdown, cost estimator, live tracking table. | Final Milestone |
-| **User Interface (UI)** | **Screen 8 (Dispatch Update)** | Active placeholder tab documenting DB backend objects. | Splitter view with tanker assignment combo box and complaint status resolution editor. | Final Milestone |
-| **User Interface (UI)** | **Screen 12 (Fleet & Staff)** | Active placeholder tab documenting DB backend objects. | Tanker asset registration form and employee provisioning UI invoking `sp_ProvisionEmployee`. | Final Milestone |
-| **User Interface (UI)** | **Screen 15 (Complaints)** | Active placeholder tab documenting DB backend objects. | Citizen ticket lodging form and my complaints tracking table. | Final Milestone |
-| **User Interface (UI)** | **Screen 17 (Tanker Rates)** | Active placeholder tab documenting DB backend objects. | Form editor for updating `baseFlatRate` and `urgencySurcharge` in `TankerRate`. | Final Milestone |
-| **Database Schema** | **ERD Graphical Diagram** | Initial submitted ERD covers core schema entities. | Graphical diagram lacks the 5 additions (`ComplaintStatusLog`, `BillingRun`, `capacityTier`, `cost`, `providerId`). | Final Milestone (Update PDF) |
-| **Database Security** | **Password Hashing** | Unsalted SHA-256 via MySQL native `SHA2(password, 256)`. | Salted cryptographic hashing (e.g., `bcrypt` or `argon2`) with per-user salt. | Final Milestone (Production Hardening) |
-| **Reporting / Export** | **Document Generation** | Itemized on-screen breakdown via `BillBreakdownDialog`. | Export to formatted printable PDF receipt / invoice via Python `reportlab` or Qt print engine. | Final Milestone |
-| **Performance** | **Batch Billing Execution** | Synchronous execution on main UI thread via `sp_GenerateMonthlyBills`. | Decoupled background task queue (`QThread` / worker thread) with asynchronous event emitter. | Final Milestone |
-| **Distribution** | **Standalone Windows Exe** | Isolated builder in `packaging/` (`build_exe.py`, `build.bat`, dynamic `config.py` loading). | Fully implemented and verified. | Baseline Complete |
+| Architectural Layer | Component / Feature | As-Built Implementation (Final Baseline) | Status |
+|---|---|---|---|
+| **User Interface (UI)** | **All 18 Screens (1–18)** | All 18 screens implemented with live cross-tab synchronization (`refresh_all()`). | **COMPLETE (100%)** |
+| **Database Schema** | **Strictly 3NF Cycle-Free Schema** | 21 tables, 27 FKs, 0 directed cycles, 0 redundant triangles, 10 derived views. | **COMPLETE (100%)** |
+| **Database Security** | **Password Hashing & Log Redaction** | Salted `PBKDF2-SHA256` (100,000 iterations) in `app/db.py` + automatic SQL log redaction. | **COMPLETE (100%)** |
+| **Concurrency** | **OCC + Pessimistic Dispatch Locks** | `Bill.occVersion` OCC + `PaymentAttemptLog`, `FOR UPDATE` on `TankerRequest` & `Tanker`, slab-overlap trigger. | **COMPLETE (100%)** |
+| **Distribution** | **Standalone Windows Exe** | Isolated builder in `packaging/` (`build_exe.py`, `build.bat`, dynamic `config.py` loading). | **COMPLETE (100%)** |
 
 ---
 
@@ -487,9 +436,9 @@ The system protects domain invariants through strict MySQL engine rejection:
 ## 6. Systems Engineering Sign-Off & Viva Readiness Summary
 
 1. **Compliance with Course Mandate:**
-   - 12 of 18 screens functional (**66.7% vs 50% interim threshold**).
-   - Core transaction processing screen (Screen 4) fully functional with OCC and rollback demonstrations.
-   - 2 of 3 setup screens (Tariff, Provider/Region) fully functional; 3rd setup screen (Fleet/Staff) has backend database procedures and tables built.
+   - **18 of 18 screens functional (100% complete)** — all 3 portals (`Citizen`, `Employee`, `Admin`) fully operational with zero placeholders.
+   - Core transaction processing screen (Screen 4) fully functional with OCC, rollback, and `PaymentAttemptLog` demonstrations.
+   - All 3 configuration setup screens (Tariff, Provider/Region, Fleet/Staff) + Tanker Rates fully operational.
 2. **Database Engine Purity:**
    - All business logic, constraints, audit logging, and calculations reside inside MySQL 8.0 DDL, triggers, and procedures.
    - The desktop GUI acts as an educational and operational presentation layer equipped with a live SQL execution logger.

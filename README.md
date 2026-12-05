@@ -1,6 +1,6 @@
-# PUUMS – Interim Demo (CS355, Group 2)
+# PUUMS – Pakistan Unified Utility Management System (CS355, Group 2)
 
-MySQL schema built from our Relation Schema Diagram + PyQt5 desktop app.
+Strictly 3NF, cycle-free MySQL 8.0 schema (21 tables) + complete 18-screen PyQt5 desktop application.
 Tested on **MySQL 8.0** and MariaDB 10.11, Python 3.10+.
 
 ## 1. Setup on Windows (5 min)
@@ -32,28 +32,32 @@ Alternative: run `sql/01` → `05` in MySQL Workbench in order (the DELIMITER bl
 | Employee – KWSC dispatcher/water readings | `ahmad.khan@puums.pk` | Employee Portal |
 | Super-Admin | `admin@puums.pk` / `admin123` | Admin Portal |
 
-No role dropdown: the portal is chosen from `UserAccount.role`.
+No role dropdown: the portal is chosen from `Users.role`.
 
-## 3. Implementation progress: 12 of 18 screens (67%)
+## 3. Implementation progress: 18 of 18 screens (100%)
 
 | # | Screen | Status | Main SQL |
 |---|---|---|---|
-| 1 | Login | Done | `UserAccount` lookup with `SHA2()` |
-| 2 | Citizen Registration | Done | `sp_RegisterCitizen` (3 inserts, one transaction) |
-| 3 | Citizen Dashboard & Bills | Done | `vw_CitizenActiveBills` |
-| 4 | **Consolidated Bill Payment (transaction screen)** | Done | `sp_ProcessPayment` (OCC, COMMIT/ROLLBACK) |
+| 1 | Login | Done | Unified `Users` + `EmployeeProfile` lookup with PBKDF2-SHA256 verification |
+| 2 | Citizen Registration | Done | `sp_RegisterCitizen` (`Users` + `Premise`, one transaction) |
+| 3 | Citizen Dashboard & Bills | Done | `vw_PremiseAddress`, `vw_CitizenActiveBills` |
+| 4 | **Consolidated Bill Payment (transaction screen)** | Done | `sp_ProcessPayment` (OCC, `Payment` + `PaymentAllocation` / `PaymentAttemptLog`) |
+| 5 | On-Demand Water Tanker Booking | Done | `TankerRequest` + `TankerRate` (auto-rolls delivered charges onto premise bill) |
 | 6 | Employee Operations Queue | Done | `vw_EmployeeTaskQueue` |
-| 7 | Meter Reading Entry | Done | `INSERT MeterReading` + `trg_validate_meter_reading` |
+| 7 | Meter Reading Entry | Done | `INSERT MeterReading` + `trg_validate_meter_reading` + `vw_MeterReadingUsage` |
+| 8 | Request & Dispatch Update | Done | `sp_AssignTanker` (`FOR UPDATE`), `trg_tanker_status_sync`, `trg_complaint_status_log` |
 | 9 | Operational Analytics | Done | `vw_CollectionEfficiency`, `vw_OutstandingDebt`, `vw_RegionalConsumption` |
-| 10 | **Tariff Management (setup 1)** | Done | CRUD `Tariff`/`TariffSlab` in a transaction, `trg_prevent_overlapping_tariff` |
-| 11 | **Provider & Region Setup (setup 2)** | Done | CRUD `Provider`, `Region` |
+| 10 | **Tariff Management (setup 1)** | Done | CRUD `Tariff`/`TariffSlab` in a transaction, `UNIQUE(providerId, consumerCategory, effectiveDate)` + `trg_validate_tariff_slab_overlap` |
+| 11 | **Provider & Region Setup (setup 2)** | Done | CRUD `Provider`, `City` + `Region` (3NF) |
+| 12 | **Fleet & Staff Configuration (setup 3)** | Done | CRUD `Tanker` + `sp_ProvisionEmployee` (`Users` + `EmployeeProfile`) |
 | 13 | My Utility Connections | Done | CRUD `ServiceConnection`, `Premise` |
 | 14 | Detailed Bill Breakdown | Done | `vw_BillLineItems` |
-| 16 | Transaction Ledger & Receipts | Done | `vw_PaymentLedger` |
+| 15 | Helpdesk & Complaints | Done | `Complaint` → `ServiceConnection` + `ComplaintStatusLog` |
+| 16 | Transaction Ledger & Receipts | Done | `vw_PaymentLedger` (`Payment` UNION `PaymentAttemptLog`) |
+| 17 | Tanker Rate Configuration | Done | Versioned CRUD on `TankerRate` per provider + capacity |
 | 18 | Monthly Billing Cycle | Done | `sp_GenerateMonthlyBills` → `sp_CalculateCascadingTariff` |
-| 5, 8, 12, 15, 17 | Tanker booking, dispatch, fleet & staff, complaints, tanker rates | UI pending (final) | Tables, triggers and `sp_AssignTanker` / `sp_ProvisionEmployee` already built and used by the seed |
 
-Backend: all 5 triggers, 5 stored procedures and 7 views from proposal §2.9 are implemented (plus `sp_RegisterCitizen`, `vw_BillBalance`).
+Backend: all triggers, stored procedures, and 10 SQL views are implemented with zero `PlaceholderTab`s remaining.
 
 The **"SQL executed by this screen"** panel at the bottom of every portal prints each query the app runs, with real parameter values – use it to answer "show the query behind this screen".
 
@@ -76,29 +80,27 @@ The **"SQL executed by this screen"** panel at the bottom of every portal prints
    - Analytics: KPIs, heatmap, outstanding debt.
 6. **SQL (2 min)** – open `sql/06_demo_queries.sql` in Workbench; Section B shows every trigger/constraint rejecting bad data.
 
-## 5. Schema additions vs the submitted ERD (update the ERD before the final)
+## 5. 3NF & Cycle-Free Schema Redesign (21 tables)
 
 | Change | Why |
 |---|---|
-| `TankerRequest.capacityTier` (FK → TankerRate), `TankerRequest.cost` | A pending request has no tanker yet, so its size and price must be stored on the request; cost is a snapshot so later rate changes don't alter old orders |
-| `Complaint.providerId` (FK → Provider) | Screen 15 records *which utility* a complaint is about |
-| `ComplaintStatusLog` table | Target of `trg_complaint_status_log` (proposal §2.9.3) |
-| `BillingRun` table | "Billing History" grid on Screen 18; skipped/failed counts can't be derived later |
-| `BillingRun` count columns named `billsGenerated/Skipped/Failed` | `generated` is a reserved word in MySQL 8 |
-
-Interpretation choices worth knowing if asked:
-- `ServiceConnection` has `UNIQUE(premiseId, providerId)` – one account per utility per premise.
-- `trg_prevent_overlapping_tariff`: the ERD has only `effectiveDate` (no end date), so a version runs until the next one starts; the trigger blocks two versions starting on the same date.
-- "Update ledger balance" (proposal §2.4 step 3) has no stored column: the balance is derived from `PaymentAllocation` in `vw_BillBalance`, so it is correct the moment the transaction commits.
-- Unpaid/delivered tanker charges in a month are added to that month's KWSC bill as a `Water tanker charges` line item.
-- Passwords are SHA-256 via `SHA2()` (fine for a demo; a real system would use a salted hash such as bcrypt).
+| Unified `Users` + thin `EmployeeProfile` (replaces `UserAccount`, `Citizen`, `Employee`) | Eliminates duplicated `email`/`phone`/`name`/`username`/`role` columns across identity tables |
+| `City` → `Region` split | Removes transitive dependency `regionId → city → province` |
+| `Premise` drops composite `address` (derived in `vw_PremiseAddress`) | Eliminates composite string duplication with `houseNo`/`street`/`area` |
+| `Complaint` links only to `ServiceConnection` | Removes `Complaint ↔ Premise ↔ Citizen` circular triangle and `premiseId → cnic` transitive dependency |
+| `Tanker` drops FK to `TankerRate`; `TankerRate` is versioned (`tankerRateId`) + linked to `Provider` | Removes `TankerRequest ↔ Tanker ↔ TankerRate` triangle, `capacityTier`/`capacityLiters` duplication, and hardcoded `LIMIT 1` water provider |
+| `TankerRequest` links to `Premise` + `isBilled` flag (drops `cnic`, `deliveryAddress`, `cost`) | Derives address/region/cost cleanly, prevents double-billing, and bills the exact premise without creating a cycle back to `Bill` |
+| `Bill` drops stored subtotals/status; `MeterReading` drops stored `previousReading`; `Payment` drops `cnic`/`amountPaid` | Pure 3NF — all totals, balances, statuses, and consumption deltas are computed in `vw_BillBalance`, `vw_MeterReadingUsage`, and `vw_PaymentLedger` |
+| `PaymentAttemptLog` table | Separates rolled-back/failed payment attempts from settled `Payment` rows without re-introducing a `Payment → Users` cycle |
+| `BillingRun.runByUserId` FK → `Users` | Replaces unnormalized free-text `runBy` string |
+| Salted `PBKDF2-SHA256` hashing in `app/db.py` + SQL log redaction | Replaces unsalted MySQL `SHA2()` and prevents plaintext passwords from appearing in the GUI SQL log |
 
 ## 6. Files
 
 ```
 app/config.py          MySQL connection settings
 setup_db.py            builds the database (handles DELIMITER)
-sql/01_schema.sql      20 tables
+sql/01_schema.sql      21 tables (strictly 3NF, cycle-free)
 sql/02_triggers.sql    triggers
 sql/03_views.sql       views
 sql/04_procedures.sql  stored procedures
